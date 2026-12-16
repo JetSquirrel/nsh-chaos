@@ -1,0 +1,11 @@
+{
+  "name": "partial-degrade",
+  "id": "dev.nsh-chaos.examples.partial-degrade",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "nsh-chaos": {
+      "path": "../.."
+    }
+  }
+}

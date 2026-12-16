@@ -1,0 +1,22 @@
+[package]
+name = "nsh-chaos"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Deterministic simulation testing for Native Shell (NSH) apps: seeded network faults, lifecycle churn and user actions on virtual time, generic reliability oracles, shrinking and replay"
+repository = "https://github.com/JetSquirrel/nsh-chaos"
+readme = "../README.md"
+keywords = ["nsh", "chaos", "testing", "simulation", "sre"]
+categories = ["development-tools::testing", "command-line-utilities"]
+
+# Built on its own, not as part of an app's workspace.
+[workspace]
+
+[[bin]]
+name = "nsh-chaos"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = { version = "0.9", features = ["preserve_order"] }

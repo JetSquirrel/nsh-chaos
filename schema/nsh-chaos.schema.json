@@ -1,0 +1,324 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/JetSquirrel/nsh-chaos/schema/nsh-chaos.schema.json",
+  "title": "nsh-chaos configuration",
+  "description": "nsh-chaos.toml, read as JSON. The same keys (minus script, seeds, seed and jobs, which only the CLI reads) are the ChaosConfig the library's chaos() takes. Durations are milliseconds or strings with a unit (\"250ms\", \"1.5s\", \"2m\"). Unknown keys are errors.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["entry"],
+  "$defs": {
+    "duration": {
+      "oneOf": [
+        { "type": "number", "minimum": 0 },
+        { "type": "string", "pattern": "^\\s*\\d+(\\.\\d+)?\\s*(ms|s|m|h)?\\s*$" }
+      ]
+    },
+    "range": {
+      "type": "array",
+      "items": { "type": "number", "minimum": 0 },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "[min, max] milliseconds"
+    },
+    "selector": {
+      "type": "string",
+      "description": "An nsh/test selector: id:<testID>, label:<accessibilityLabel>, text:<text>, view:<id>, or a bare string (a test id, a label, then a text)"
+    },
+    "fault": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "status"],
+          "properties": {
+            "kind": { "const": "status" },
+            "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+            "retryAfter": { "type": "number", "minimum": 0, "description": "seconds, sent as Retry-After" },
+            "delay": { "$ref": "#/$defs/range" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "message"],
+          "properties": {
+            "kind": { "const": "error" },
+            "message": { "type": "string" },
+            "delay": { "$ref": "#/$defs/range" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "delay"],
+          "properties": { "kind": { "const": "latency" }, "delay": { "$ref": "#/$defs/range" } }
+        },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "hang" } } },
+        { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "offline" } } },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "corrupt" },
+            "mode": { "enum": ["partial", "empty", "truncate", "graphql-partial"] },
+            "delay": { "$ref": "#/$defs/range" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "stream" },
+            "chunks": { "type": "integer", "minimum": 2 },
+            "chunkDelay": { "$ref": "#/$defs/range" },
+            "stall": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "module", "export"],
+          "properties": {
+            "kind": { "const": "module" },
+            "module": { "type": "string" },
+            "export": { "type": "string" },
+            "error": { "type": "string" },
+            "delay": { "$ref": "#/$defs/range" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "storage" },
+            "key": { "type": "string" },
+            "mode": { "enum": ["corrupt-json", "empty", "truncate", "wrong-type", "null-fields"] },
+            "value": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "action"],
+          "properties": {
+            "kind": { "const": "ws" },
+            "action": { "enum": ["drop", "reject", "delay", "drop-frame", "reorder", "corrupt", "blackhole"] },
+            "direction": { "enum": ["in", "out", "both"] },
+            "code": { "type": "integer", "minimum": 1000, "maximum": 4999 },
+            "reason": { "type": "string" },
+            "delay": { "$ref": "#/$defs/range" },
+            "corruptMode": { "enum": ["partial", "empty", "truncate", "graphql-partial"] }
+          }
+        }
+      ]
+    },
+    "stubResponse": {
+      "type": "object",
+      "description": "An nsh/test StubResponse",
+      "properties": {
+        "status": { "type": "integer" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "body": {},
+        "error": { "type": "string" },
+        "delay": { "type": "number", "minimum": 0 },
+        "parts": { "type": "array" },
+        "open": { "type": "boolean" }
+      }
+    },
+    "limit": { "oneOf": [{ "type": "number", "minimum": 0 }, { "const": false }] },
+    "window": { "oneOf": [{ "$ref": "#/$defs/duration" }, { "const": false }] }
+  },
+  "properties": {
+    "entry": { "type": "string", "description": "The app's entry, relative to the configuration file (CLI) or the test file (library)" },
+    "script": { "type": "string", "description": "CLI: a module whose default export is merged over this configuration (route functions, invariants, custom actions)" },
+    "seeds": { "type": "integer", "minimum": 1, "description": "CLI: scenarios per run (100)" },
+    "seed": { "type": "integer", "minimum": 0, "description": "CLI: the first seed (1)" },
+    "jobs": { "type": "integer", "minimum": 1, "description": "CLI: nsh test processes at once" },
+    "duration": { "$ref": "#/$defs/duration", "description": "Virtual time per scenario (60s)" },
+    "tick": { "$ref": "#/$defs/duration", "description": "Clock step between observations, the oracles' time resolution (50ms)" },
+    "recovery": { "$ref": "#/$defs/duration", "description": "Healthy time at the end of each scenario (20s)" },
+    "presets": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "*",
+          "flaky-network",
+          "upstream-503-storm",
+          "slow-loris",
+          "outage",
+          "lifecycle",
+          "route-churn",
+          "corrupt-data",
+          "stream-stall",
+          "optional-outage",
+          "clock-skew",
+          "sleep-wake",
+          "image-outage",
+          "env-churn",
+          "a11y-explore",
+          "storage-corrupt",
+          "ws-disconnect-storm",
+          "ws-frame-chaos",
+          "ws-blackhole"
+        ]
+      }
+    },
+    "faults": {
+      "type": "array",
+      "description": "Episodes every scenario has",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end", "fault"],
+        "properties": {
+          "start": { "$ref": "#/$defs/duration" },
+          "end": { "$ref": "#/$defs/duration" },
+          "match": { "type": "string" },
+          "p": { "type": "number", "minimum": 0, "maximum": 1 },
+          "fault": { "$ref": "#/$defs/fault" }
+        }
+      }
+    },
+    "target": {
+      "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
+      "description": "URL patterns preset faults apply to (*)"
+    },
+    "optionalTargets": {
+      "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
+      "description": "Non-critical URL patterns (recommendations, telemetry, ads...): their outage must not break core flows"
+    },
+    "telemetry": {
+      "description": "Client observability/telemetry endpoint (e.g. nsh-otel OTLP /v1/traces) for Detection-plane verification",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["endpoint"],
+          "properties": {
+            "endpoint": { "type": "string" },
+            "format": { "enum": ["auto", "otlp", "generic"] },
+            "expectOnFailure": { "type": "boolean" },
+            "expectWithin": { "$ref": "#/$defs/duration" },
+            "maxRate": { "$ref": "#/$defs/limit" },
+            "isolate": { "type": "boolean" },
+            "verifyTracePropagation": { "type": "boolean", "description": "Verify failed requests with traceparent have matching traceId in exported spans (true)" },
+            "minErrorContextSpans": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "const": false }], "description": "Require at least N spans alongside error exports (errorBuffer/parent context)" },
+            "maxSpanDuration": { "$ref": "#/$defs/window", "description": "Fail if any exported OTLP span exceeds this duration" }
+          }
+        }
+      ]
+    },
+    "routes": {
+      "type": "object",
+      "description": "Healthy responses by \"<METHOD> <URL>\" (a bare URL is a GET; * matches any text)",
+      "additionalProperties": { "$ref": "#/$defs/stubResponse" }
+    },
+    "latency": { "$ref": "#/$defs/range", "description": "Latency of healthy responses without a delay of their own ([20, 150])" },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": { "weight": { "type": "number", "exclusiveMinimum": 0 } },
+        "oneOf": [
+          { "required": ["press"], "properties": { "press": { "$ref": "#/$defs/selector" } } },
+          {
+            "required": ["type", "text"],
+            "properties": {
+              "type": { "$ref": "#/$defs/selector" },
+              "text": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }
+            }
+          },
+          { "required": ["scroll"], "properties": { "scroll": { "$ref": "#/$defs/selector" }, "distance": { "type": "number" } } },
+          { "required": ["back"], "properties": { "back": { "const": true } } },
+          { "required": ["host"], "properties": { "host": { "type": "string" }, "data": {} } },
+          { "required": ["lifecycle"], "properties": { "lifecycle": { "const": "cycle" } } },
+          { "required": ["explore"], "properties": { "explore": { "const": true } } },
+          {
+            "required": ["viewport"],
+            "properties": {
+              "viewport": {
+                "type": "array",
+                "items": { "type": "array", "items": { "type": "number", "minimum": 1 }, "minItems": 2, "maxItems": 2 }
+              }
+            }
+          },
+          { "required": ["colorScheme"], "properties": { "colorScheme": { "const": "toggle" } } }
+        ]
+      }
+    },
+    "actionRate": { "type": "number", "minimum": 0, "description": "Average actions per second (0.3)" },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "loading": { "$ref": "#/$defs/selector" },
+        "error": { "$ref": "#/$defs/selector" },
+        "ready": { "$ref": "#/$defs/selector" }
+      }
+    },
+    "recoveryPresses": { "type": "array", "items": { "$ref": "#/$defs/selector" } },
+    "oracles": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxEndpointRate": { "$ref": "#/$defs/limit", "description": "Requests to one endpoint in any 1 s (10)" },
+        "maxTotalRate": { "$ref": "#/$defs/limit", "description": "Requests in any 1 s (30)" },
+        "backoff": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "minStreak": { "type": "integer", "minimum": 1 },
+                "minGap": { "$ref": "#/$defs/duration" },
+                "growth": { "type": "number", "minimum": 1 },
+                "cap": { "$ref": "#/$defs/duration" }
+              }
+            },
+            { "const": false }
+          ]
+        },
+        "maxInflight": { "$ref": "#/$defs/limit", "description": "Requests awaiting an answer at once (8)" },
+        "maxLoading": { "$ref": "#/$defs/window", "description": "Loading probe shown without a break (15s)" },
+        "maxBlank": { "$ref": "#/$defs/window", "description": "No text on screen (5s)" },
+        "recoverWithin": { "$ref": "#/$defs/window", "description": "Back after faults stop (10s)" },
+        "appErrors": { "type": "boolean" },
+        "unhandledRejections": { "type": "boolean", "description": "Fail when NSH reports an unhandled promise rejection (true)" },
+        "maxCommitRate": { "$ref": "#/$defs/limit", "description": "Commits per second via app.workCounts() (120)" },
+        "maxLayoutRate": { "$ref": "#/$defs/limit", "description": "Layouts per second via app.workCounts() (2000)" },
+        "dependencyIsolation": { "type": "boolean", "description": "Fail if core screen enters error while only optionalTargets are faulted" },
+        "maxWsConnectRate": { "$ref": "#/$defs/limit", "description": "WebSocket connect attempts to one URL in any 1 s (5)" },
+        "wsBackoff": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "minStreak": { "type": "integer", "minimum": 1 },
+                "minGap": { "$ref": "#/$defs/duration" },
+                "growth": { "type": "number", "minimum": 1 },
+                "cap": { "$ref": "#/$defs/duration" }
+              }
+            },
+            { "const": false }
+          ]
+        }
+      }
+    },
+    "open": { "type": "object", "description": "Other nsh/test OpenOptions (storage, platform, locale, host...)" },
+    "shrink": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "object", "additionalProperties": false, "properties": { "maxRuns": { "type": "integer", "minimum": 1 } } }
+      ]
+    },
+    "checkReproducible": { "type": "boolean" },
+    "traceAll": { "type": "boolean" },
+    "handleDialogs": { "type": "boolean", "description": "Deterministically dismiss AlertDialogs during runs" },
+    "screenshot": { "type": "string", "description": "Save a screenshot via app.screenshot(path) on first violation or end" }
+  }
+}

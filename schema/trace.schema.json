@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/JetSquirrel/nsh-chaos/schema/trace.schema.json",
+  "title": "nsh-chaos trace event",
+  "description": "One line of a trace file (traces/seed-N.jsonl): the events of one scenario run in time order. t is virtual milliseconds since the app opened. The first event is start (version 1), the last end. Times of requests are quantized to the run's tick; see docs/DESIGN.md.",
+  "type": "object",
+  "required": ["type", "t"],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "required": ["id", "t", "method", "url", "endpoint", "faults", "status", "error", "hang", "end", "unrouted", "cause"],
+      "properties": {
+        "id": { "type": "integer", "description": "Order in which the network saw it" },
+        "t": { "type": "number" },
+        "method": { "type": "string" },
+        "url": { "type": "string" },
+        "endpoint": { "type": "string", "description": "method and URL without query or fragment: what rates and backoff are counted against" },
+        "faults": { "type": "array", "items": { "type": "string" }, "description": "kind[:detail] of each fault that applied: status:503, error, offline, hang, latency:300-3000" },
+        "status": { "type": ["integer", "null"], "description": "null when it failed without a response or hung" },
+        "error": { "type": ["string", "null"] },
+        "hang": { "type": "boolean" },
+        "end": { "type": ["number", "null"], "description": "when the answer reaches the app; null when it hangs" },
+        "unrouted": { "type": "boolean", "description": "no configured route answered it" },
+        "cause": { "enum": ["app", "step"], "description": "step: made in the tick a scenario step was taken in" },
+        "traceId": { "type": "string", "description": "W3C traceparent trace ID carried by this request, when present" }
+      }
+    },
+    "wsEvent": {
+      "type": "object",
+      "required": ["id", "connId", "t", "url", "kind", "fault"],
+      "properties": {
+        "id": { "type": "integer" },
+        "connId": { "type": "integer" },
+        "t": { "type": "number" },
+        "url": { "type": "string" },
+        "kind": { "enum": ["connect", "open", "reject", "drop", "close", "in", "out", "drop-frame", "delay", "reorder", "corrupt", "blackhole"] },
+        "fault": { "type": ["string", "null"] },
+        "code": { "type": "integer" },
+        "detail": { "type": "string" },
+        "cause": { "enum": ["app", "step"] }
+      }
+    },
+    "telemetryRecord": {
+      "type": "object",
+      "required": ["id", "t", "url", "format", "spans", "errorSpans", "errors", "delivered"],
+      "properties": {
+        "id": { "type": "integer" },
+        "t": { "type": "number" },
+        "url": { "type": "string" },
+        "format": { "enum": ["otlp", "generic"] },
+        "spans": { "type": "integer" },
+        "errorSpans": { "type": "integer" },
+        "errors": { "type": "array", "items": { "type": "string" } },
+        "delivered": { "type": "boolean" },
+        "spanDetails": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "status"],
+            "properties": {
+              "name": { "type": "string" },
+              "traceId": { "type": "string" },
+              "spanId": { "type": "string" },
+              "parentSpanId": { "type": "string" },
+              "status": { "enum": ["ok", "error", "unset"] },
+              "durationMs": { "type": "number" },
+              "error": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "start" },
+        "t": { "const": 0 },
+        "version": { "const": 1 },
+        "seed": { "type": "integer" },
+        "scenario": { "type": "object", "description": "The Scenario (see the Scenario type in src/types.ts): enough to replay the run" }
+      },
+      "required": ["version", "seed", "scenario"]
+    },
+    {
+      "properties": {
+        "type": { "const": "episode" },
+        "phase": { "enum": ["start", "end"] },
+        "episode": { "type": "integer" },
+        "source": { "type": "string", "description": "the preset that drew it, or custom" },
+        "fault": { "type": "object" }
+      },
+      "required": ["phase", "episode", "source", "fault"]
+    },
+    {
+      "properties": { "type": { "const": "request" }, "request": { "$ref": "#/$defs/request" } },
+      "required": ["request"]
+    },
+    {
+      "properties": { "type": { "const": "ws" }, "event": { "$ref": "#/$defs/wsEvent" } },
+      "required": ["event"]
+    },
+    {
+      "properties": { "type": { "const": "telemetry" }, "record": { "$ref": "#/$defs/telemetryRecord" } },
+      "required": ["record"]
+    },
+    {
+      "properties": {
+        "type": { "const": "module" },
+        "module": { "type": "string" },
+        "export": { "type": "string" },
+        "fault": { "type": ["string", "null"] },
+        "error": { "type": ["string", "null"] }
+      },
+      "required": ["module", "export", "fault", "error"]
+    },
+    {
+      "properties": {
+        "type": { "const": "step" },
+        "step": { "type": "object" },
+        "outcome": { "enum": ["ok", "skipped", "failed"] },
+        "detail": { "type": "string" }
+      },
+      "required": ["step", "outcome"]
+    },
+    {
+      "properties": { "type": { "const": "probe" }, "state": { "enum": ["loading", "error", "ready", "blank", "other"] } },
+      "required": ["state"]
+    },
+    {
+      "properties": {
+        "type": { "const": "violation" },
+        "oracle": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "required": ["oracle", "message"]
+    },
+    {
+      "properties": { "type": { "const": "end" }, "metrics": { "type": "object" } },
+      "required": ["metrics"]
+    }
+  ]
+}

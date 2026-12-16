@@ -1,0 +1,13 @@
+entry = "App.tsx"
+seeds = 100
+
+[routes."GET https://api.example.com/feed"]
+body = [{ id = 1, title = "Hello" }, { id = 2, title = "World" }]
+
+[probes]
+loading = "id:loading"
+error = "id:error"
+ready = "id:feed"
+
+[[actions]]
+press = "Refresh"

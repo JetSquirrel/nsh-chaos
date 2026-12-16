@@ -1,0 +1,27 @@
+# Demonstrates Twitch-style partial data degradation + Uber-style non-critical dependency isolation
+# + deterministic accessibility-tree exploration + clock/environment chaos.
+entry = "App.tsx"
+seeds = 30
+presets = [
+  "flaky-network",
+  "upstream-503-storm",
+  "corrupt-data",
+  "optional-outage",
+  "clock-skew",
+  "env-churn",
+  "a11y-explore",
+]
+
+# Non-critical endpoint: its outage must never cascade into probes.error.
+optionalTargets = ["https://api.example.com/recommendations*"]
+
+[routes."GET https://api.example.com/feed"]
+body = { items = [{ id = 1, title = "Headline A" }, { id = 2, title = "Headline B" }] }
+
+[routes."GET https://api.example.com/recommendations"]
+body = { items = [{ id = 10, title = "Suggested For You" }] }
+
+[probes]
+loading = "id:loading"
+error = "id:error"
+ready = "id:feed"

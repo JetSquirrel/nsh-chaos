@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-chaos",
+      "version": "0.1.0",
+      "path": "../..",
+      "exports": {
+        "nsh-chaos": "src/index.ts"
+      }
+    }
+  ]
+}

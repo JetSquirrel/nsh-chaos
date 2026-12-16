@@ -1,0 +1,12 @@
+entry = "App.tsx"
+script = "chaos.ts"   # the search route (answers from the query) and the results-match-query invariant
+seeds = 50
+presets = ["flaky-network"]
+actionRate = 1.5
+
+[[actions]]
+type = "id:search"
+text = ["n", "ns", "nsh", "nsh chaos", "rust", "rus"]
+
+[oracles]
+maxEndpointRate = 20   # typing fires a request per change: allow a fast typist
