@@ -537,8 +537,7 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
   const brokenInvariants = new Set<string>();
 
   // Deterministic render/layout tracking via app.workCounts() (headless).
-  // Sampled once per second of virtual time, not per tick: workCounts() synchronizes with the engine core, so
-  // per-tick polling would slow the simulation down. The rates are the peak over those 1 s windows.
+  // Sampled every tick (measured: no visible cost); the rates are the peak over a sliding 1 s window.
   let startWork: { commits: number; mountItems: number; layouts: number } | null = null;
   let totalCommits = 0;
   let totalMountItems = 0;
@@ -548,7 +547,7 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
   let commitPeakAt = 0;
   let layoutPeakAt = 0;
   let lastWork: { commits: number; mountItems: number; layouts: number } | null = null;
-  let lastWorkAt = 0;
+  const workWindow: { t: number; commits: number; layouts: number }[] = [];
 
   const readWork = (a: App): { commits: number; mountItems: number; layouts: number } | null => {
     try {
@@ -559,27 +558,37 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
     }
   };
 
-  /** Closes a work-count window when a second of virtual time has passed (or at the end of the run). */
-  const sampleWork = (a: App, final = false) => {
-    if (!lastWork) return;
-    const elapsed = net.now - lastWorkAt;
-    if (elapsed <= 0 || (elapsed < 1_000 && !final)) return;
-    const w = readWork(a);
-    if (!w) return;
-    // A window longer than a second (a sleep step) counts as its mean; a shorter last one as a full second.
-    const secs = Math.max(1, elapsed / 1_000);
-    const c = Math.round((w.commits - lastWork.commits) / secs);
-    const l = Math.round((w.layouts - lastWork.layouts) / secs);
+  /** Adds the work of the tick that began at `from` and updates the peaks over the last second. Commits all count.
+   * Layouts count only when they keep coming: one commit that mounts a big screen lays out thousands of views once,
+   * which is not thrashing. So a tick a step was taken in (the user opened that screen) counts none, and neither
+   * does the heaviest tick of the window (the screen a response or a timer brought). */
+  const sampleWork = (a: App, from: number) => {
+    const w = lastWork && readWork(a);
+    if (!w || !lastWork) return;
+    const now = net.now;
+    const secs = Math.max(1, (now - from) / 1_000); // a sleep step's tick is longer than a second: its mean
+    const layouts = net.stepTick >= from ? 0 : (w.layouts - lastWork.layouts) / secs;
+    workWindow.push({ t: now, commits: (w.commits - lastWork.commits) / secs, layouts });
+    lastWork = w;
+    while (workWindow[0].t <= now - 1_000) workWindow.shift();
+    let c = 0;
+    let l = 0;
+    let heaviest = 0;
+    for (const x of workWindow) {
+      c += x.commits;
+      l += x.layouts;
+      heaviest = Math.max(heaviest, x.layouts);
+    }
+    c = Math.round(c);
+    l = Math.round(l - heaviest);
     if (c > commitRate) {
       commitRate = c;
-      commitPeakAt = net.now;
+      commitPeakAt = now;
     }
     if (l > layoutRate) {
       layoutRate = l;
-      layoutPeakAt = net.now;
+      layoutPeakAt = now;
     }
-    lastWork = w;
-    lastWorkAt = net.now;
   };
 
   const observe = (a: App) => {
@@ -672,6 +681,7 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
     await flushWs(app);
     observe(app);
     while (net.now < scenario.duration) {
+      const from = net.now;
       while (next < due.length && due[next].t <= net.now) await due[next++].run(app);
       wsHub.onTick(net.now);
       flushTimers();
@@ -682,13 +692,12 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
       flushTimers();
       await flushWs(app);
       observe(app);
-      sampleWork(app);
+      sampleWork(app, from);
       if (cfg.screenshot && !screenshotTaken && violations.length > 0) {
         screenshotTaken = true;
         try { await app.screenshot(cfg.screenshot); } catch {}
       }
     }
-    sampleWork(app, true);
     const endWork = readWork(app);
     if (startWork && endWork) {
       totalCommits = Math.max(0, endWork.commits - startWork.commits);
@@ -698,7 +707,7 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
         violate({ oracle: "render-storm", t: commitPeakAt, message: `${commitRate} commits in 1 s (limit ${o.maxCommitRate}; ${totalCommits} over the run)` });
       }
       if (o.maxLayoutRate !== null && layoutRate > o.maxLayoutRate) {
-        violate({ oracle: "layout-thrash", t: layoutPeakAt, message: `${layoutRate} layouts in 1 s (limit ${o.maxLayoutRate}; ${totalLayouts} over the run)` });
+        violate({ oracle: "layout-thrash", t: layoutPeakAt, message: `${layoutRate} repeated layouts in 1 s (limit ${o.maxLayoutRate}; ${totalLayouts} over the run)` });
       }
     }
     if (cfg.screenshot && !screenshotTaken) {
@@ -970,6 +979,7 @@ export async function runAndExplain(
     scenario,
     reproducible: null,
     coverage: out.coverage,
+    telemetry: cfg.telemetry !== null,
     ...(extra?.mutated ? { mutated: true } : {}),
     wallMs: 0,
   };

@@ -1012,7 +1012,8 @@ fn summarize(loaded: &Loaded, results: &[Value], out: &Path, wall: f64) -> Resul
             }
         }
     }
-    let has_telemetry = loaded.config.contains_key("telemetry");
+    // A script may configure telemetry too, which the TOML does not show: the results say whether it ran.
+    let has_telemetry = results.iter().any(|r| r["telemetry"].as_bool() == Some(true));
     let scorecard = compute_scorecard(results, has_telemetry, skipped.contains_key("recovery"));
     let fmt_axis = |v: &Value| v.as_f64().map(|n| format!("{n:.1}%")).unwrap_or_else(|| "n/a".into());
     if preset_parts.is_empty() {

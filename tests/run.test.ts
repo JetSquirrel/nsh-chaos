@@ -80,6 +80,18 @@ describe("runner", () => {
     expect(burst.violations.find((v) => v.oracle === "render-storm")!.t).toBeLessThan(6_000);
   }, 60_000);
 
+  test("layout-thrash is layout work that keeps coming, not a big screen mounting", async () => {
+    const run = async (entry: string, steps: Scenario["steps"] = []) =>
+      (await runScenario(resolveConfig({ entry, probes: { ready: "id:ready" } }), { ...quiet(15_000), steps })).metrics;
+    // 1,500 rows mount on a timer at 1 s, then on each press: thousands of layouts, each time in one commit.
+    const mount = await run("./fixtures/heavy-mount.tsx", [2_000, 2_300, 2_600].map((t) => ({ t, step: { press: "id:toggle" } })));
+    expect(mount.layouts).toBeGreaterThan(2_000);
+    expect(mount.maxLayoutRate).toBeLessThan(100);
+    // 300 rows change width every 50 ms.
+    const out = await runScenario(resolveConfig({ entry: "./fixtures/layout-thrash.tsx", probes: { ready: "id:ready" } }), quiet(15_000));
+    expect(out.violations.map((v) => v.oracle)).toEqual(["layout-thrash"]);
+  }, 60_000);
+
   test("dependency-isolation catches an optional endpoint outage breaking the core screen", async () => {
     const routes = {
       "https://api.test/feed": { body: { items: [1, 2] } },

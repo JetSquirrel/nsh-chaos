@@ -54,7 +54,7 @@ proposal planned to prototype already exists. nsh-chaos is a library on top of t
 | loading-timeout / blank-screen | probe state each tick | `blank-screen` sees text only: an image- or canvas-only screen counts as blank, so turn it off for those apps |
 | recovery | the first tick after faults stop where the app is back | apps that need a user action to recover should list it in `recoveryPresses` |
 | `app-crash` / `event-loop-stall` | rejections of steps and `runFor` with "the app threw"; the 2 s budget message means a stall | a stall under 2 s is not detected |
-| `render-storm` / `layout-thrash` | deterministic `app.workCounts()` deltas over 1 s windows of virtual time, peak window reported (one call per virtual second) | headless only (skipped cleanly on real `--target` hosts) |
+| `render-storm` / `layout-thrash` | deterministic `app.workCounts()` deltas per tick, peak over a sliding 1 s window; layouts leave out step ticks and the window's heaviest tick, so a screen mounting once does not count | headless only (skipped cleanly on real `--target` hosts) |
 | `dependency-isolation` | checks `probes.error` while only `optionalTargets` episodes are active and no core request failed | requires `optionalTargets` and `probes.error` |
 
 ## Determinism findings (measured on NSH 0.9.0)

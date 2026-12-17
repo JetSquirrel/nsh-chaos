@@ -208,7 +208,8 @@ export interface OracleConfig {
   unhandledRejections?: boolean;
   /** Commits per second of virtual time from `app.workCounts()` (120): catches render storms / state loops. */
   maxCommitRate?: number | false;
-  /** Layouts per second of virtual time from `app.workCounts()` (2000): catches layout thrashing. */
+  /** Repeated layouts per second of virtual time from `app.workCounts()` (2000): catches layout thrashing. A single
+   * heavy commit (a big screen mounting) and the ticks steps are taken in do not count. */
   maxLayoutRate?: number | false;
   /** When only `optionalTargets` are faulted, the app must not enter the `error` probe state (true when `optionalTargets` is set). */
   dependencyIsolation?: boolean;
@@ -363,7 +364,7 @@ export interface Metrics {
   layouts: number;
   /** Peak commits in any 1 s of virtual time. */
   maxCommitRate: number;
-  /** Peak layouts in any 1 s of virtual time. */
+  /** Peak repeated layouts in any 1 s of virtual time (see `oracles.maxLayoutRate`). */
   maxLayoutRate: number;
   /** WebSocket connect attempts recorded in the run. */
   wsConnects: number;
@@ -411,6 +412,8 @@ export interface RunResult {
   minimized?: { scenario: Scenario; runs: number; trace: TraceEvent[] };
   /** Whether running the scenario again made the same requests (`null`: not checked). */
   reproducible: boolean | null;
+  /** Whether `telemetry` was configured (in the TOML or by a script), so the detection checks ran. */
+  telemetry: boolean;
   /** Unique behavioral coverage features observed in this run (probe transitions, endpoint outcomes, steps). */
   coverage: string[];
   /** True when this scenario was created by mutating a coverage-interesting corpus scenario (`--guided`). */

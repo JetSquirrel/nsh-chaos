@@ -289,7 +289,7 @@
         "appErrors": { "type": "boolean" },
         "unhandledRejections": { "type": "boolean", "description": "Fail when NSH reports an unhandled promise rejection (true)" },
         "maxCommitRate": { "$ref": "#/$defs/limit", "description": "Commits per second via app.workCounts() (120)" },
-        "maxLayoutRate": { "$ref": "#/$defs/limit", "description": "Layouts per second via app.workCounts() (2000)" },
+        "maxLayoutRate": { "$ref": "#/$defs/limit", "description": "Repeated layouts per second via app.workCounts() (2000); one heavy commit and the ticks steps are taken in do not count" },
         "dependencyIsolation": { "type": "boolean", "description": "Fail if core screen enters error while only optionalTargets are faulted" },
         "maxWsConnectRate": { "$ref": "#/$defs/limit", "description": "WebSocket connect attempts to one URL in any 1 s (5)" },
         "wsBackoff": {
