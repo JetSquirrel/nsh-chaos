@@ -148,7 +148,7 @@ export function corruptStorageValue(original: string | undefined, mode: StorageC
   if (original) {
     try {
       const parsed = JSON.parse(original);
-      const mutated = corruptBody(parsed, "partial", r);
+      const mutated = corruptBody(parsed, "partial", r).body;
       return typeof mutated === "string" ? mutated : JSON.stringify(mutated);
     } catch {}
   }
@@ -537,14 +537,18 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
   const brokenInvariants = new Set<string>();
 
   // Deterministic render/layout tracking via app.workCounts() (headless).
-  // Sampled at start and end only: workCounts() synchronizes with the engine core, so per-tick polling
-  // would severely slow down 150x virtual-time simulation.
+  // Sampled once per second of virtual time, not per tick: workCounts() synchronizes with the engine core, so
+  // per-tick polling would slow the simulation down. The rates are the peak over those 1 s windows.
   let startWork: { commits: number; mountItems: number; layouts: number } | null = null;
   let totalCommits = 0;
   let totalMountItems = 0;
   let totalLayouts = 0;
   let commitRate = 0;
   let layoutRate = 0;
+  let commitPeakAt = 0;
+  let layoutPeakAt = 0;
+  let lastWork: { commits: number; mountItems: number; layouts: number } | null = null;
+  let lastWorkAt = 0;
 
   const readWork = (a: App): { commits: number; mountItems: number; layouts: number } | null => {
     try {
@@ -553,6 +557,29 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
     } catch {
       return null;
     }
+  };
+
+  /** Closes a work-count window when a second of virtual time has passed (or at the end of the run). */
+  const sampleWork = (a: App, final = false) => {
+    if (!lastWork) return;
+    const elapsed = net.now - lastWorkAt;
+    if (elapsed <= 0 || (elapsed < 1_000 && !final)) return;
+    const w = readWork(a);
+    if (!w) return;
+    // A window longer than a second (a sleep step) counts as its mean; a shorter last one as a full second.
+    const secs = Math.max(1, elapsed / 1_000);
+    const c = Math.round((w.commits - lastWork.commits) / secs);
+    const l = Math.round((w.layouts - lastWork.layouts) / secs);
+    if (c > commitRate) {
+      commitRate = c;
+      commitPeakAt = net.now;
+    }
+    if (l > layoutRate) {
+      layoutRate = l;
+      layoutPeakAt = net.now;
+    }
+    lastWork = w;
+    lastWorkAt = net.now;
   };
 
   const observe = (a: App) => {
@@ -639,6 +666,7 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
     const clock = app.clock!;
     let next = 0;
     startWork = readWork(app);
+    lastWork = startWork;
     wsHub.onTick(net.now);
     flushTimers();
     await flushWs(app);
@@ -654,24 +682,23 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
       flushTimers();
       await flushWs(app);
       observe(app);
+      sampleWork(app);
       if (cfg.screenshot && !screenshotTaken && violations.length > 0) {
         screenshotTaken = true;
         try { await app.screenshot(cfg.screenshot); } catch {}
       }
     }
+    sampleWork(app, true);
     const endWork = readWork(app);
     if (startWork && endWork) {
       totalCommits = Math.max(0, endWork.commits - startWork.commits);
       totalMountItems = Math.max(0, endWork.mountItems - startWork.mountItems);
       totalLayouts = Math.max(0, endWork.layouts - startWork.layouts);
-      const elapsedSec = Math.max(0.1, net.now / 1000);
-      commitRate = Math.round(totalCommits / elapsedSec);
-      layoutRate = Math.round(totalLayouts / elapsedSec);
       if (o.maxCommitRate !== null && commitRate > o.maxCommitRate) {
-        violate({ oracle: "render-storm", t: net.now, message: `${commitRate} commits/s over ${fmt(net.now)} (${totalCommits} total, limit ${o.maxCommitRate}/s)` });
+        violate({ oracle: "render-storm", t: commitPeakAt, message: `${commitRate} commits in 1 s (limit ${o.maxCommitRate}; ${totalCommits} over the run)` });
       }
       if (o.maxLayoutRate !== null && layoutRate > o.maxLayoutRate) {
-        violate({ oracle: "layout-thrash", t: net.now, message: `${layoutRate} layouts/s over ${fmt(net.now)} (${totalLayouts} total, limit ${o.maxLayoutRate}/s)` });
+        violate({ oracle: "layout-thrash", t: layoutPeakAt, message: `${layoutRate} layouts in 1 s (limit ${o.maxLayoutRate}; ${totalLayouts} over the run)` });
       }
     }
     if (cfg.screenshot && !screenshotTaken) {
@@ -950,7 +977,8 @@ export async function runAndExplain(
   if (!passed) {
     if (cfg.checkReproducible) {
       const again = await runScenario(cfg, scenario);
-      result.reproducible = again.metrics.signature === out.metrics.signature;
+      const oraclesOf = (o: Outcome) => [...new Set(o.violations.map((v) => v.oracle))].sort().join(",");
+      result.reproducible = again.metrics.signature === out.metrics.signature && oraclesOf(again) === oraclesOf(out);
     }
     if (cfg.shrink) result.minimized = await minimize(cfg, scenario, out.violations[0].oracle, out.violations[0].t);
   }

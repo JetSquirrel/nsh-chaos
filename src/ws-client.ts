@@ -113,6 +113,7 @@ export function createChaosWebSocket(url: string): ChaosWebSocketLike {
       emit("close", { type: "close", code, reason, wasClean: code === 1000 });
     },
     onError(message) {
+      if (readyState === 3) return; // the hub's own error + close for a rejected handshake came first
       emit("error", { type: "error", message });
     },
   };

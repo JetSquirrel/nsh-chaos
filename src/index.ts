@@ -109,8 +109,10 @@ export function describeResult(result: RunResult): string {
     const durNote = m.duration < s.duration ? ` in ${fmt(m.duration)}` : "";
     lines.push(`minimized (${result.minimized.runs} runs${durNote}) to ${what.length === 0 ? "no faults and no steps: it fails on a healthy network" : what.join("; ")}`);
   }
-  if (result.reproducible === false) lines.push("NOT reproducible: a second run made other requests (Math.random, crypto or real time in the app)");
-  lines.push(`replay: nsh-chaos run --seed ${s.seed} --seeds 1`);
+  if (result.reproducible === false) lines.push("NOT reproducible: a second run made other requests or broke other oracles (Math.random, crypto or real time in the app)");
+  lines.push(result.mutated
+    ? "replay: a guided run mutated this scenario, so the seed alone does not redraw it; use `nsh-chaos replay` on its failure file, or pass `result.scenario` to chaos(config, { scenarios: [...] })"
+    : `replay: nsh-chaos run --seed ${s.seed} --seeds 1`);
   return lines.join("\n");
 }
 

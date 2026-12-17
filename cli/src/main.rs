@@ -641,7 +641,13 @@ fn run(args: RunArgs) -> Result<bool, Fail> {
     let count = args.seeds.or(loaded.seeds).unwrap_or(100).max(1);
     let first = args.seed.or(loaded.seed).unwrap_or(1);
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let requested_jobs = args.jobs.or(loaded.jobs).unwrap_or(cores.min(8)).clamp(1, count as usize);
+    // A guided run's corpus lives in one `nsh test` process, so the scenarios it draws depend on how the seeds
+    // are shared out. One job unless asked for more keeps a guided run the same on every machine.
+    let default_jobs = if args.guided { 1 } else { cores.min(8) };
+    let requested_jobs = args.jobs.or(loaded.jobs).unwrap_or(default_jobs).clamp(1, count as usize);
+    if args.guided && requested_jobs > 1 {
+        eprintln!("note: --guided with {requested_jobs} jobs: each job keeps its own corpus, so the scenarios depend on the job count (rerun with the same -j, or replay from the failure files)");
+    }
     let native_modules = has_native_modules(&loaded.app_dir);
     let jobs = if requested_jobs > 1 && native_modules {
         eprintln!("note: using 1 job instead of {requested_jobs} (app has native nshm modules; concurrent `nsh test` processes share .nsh/test/build/1.nshc)");
@@ -690,10 +696,10 @@ fn run(args: RunArgs) -> Result<bool, Fail> {
     let wall = started.elapsed().as_secs_f64();
     let report = summarize(&loaded, &results, &out, wall)?;
     if let Some(junit) = &args.junit {
-        fs::write(junit, junit_xml(&results)).map_err(|e| format!("{}: {e}", junit.display()))?;
+        fs::write(junit, junit_xml(&results, &out)).map_err(|e| format!("{}: {e}", junit.display()))?;
     }
     if let Some(sarif) = &args.sarif {
-        let doc = sarif_report(&loaded, &results);
+        let doc = sarif_report(&loaded, &results, &out);
         fs::write(sarif, serde_json::to_string_pretty(&doc).unwrap()).map_err(|e| format!("{}: {e}", sarif.display()))?;
         println!("  sarif: {}", sarif.display());
     }
@@ -908,7 +914,7 @@ fn summarize(loaded: &Loaded, results: &[Value], out: &Path, wall: f64) -> Resul
                 println!("    minimized ({} runs{dur_info}): {}", m["runs"], minimized_summary(m));
             }
             if r["reproducible"] == Value::Bool(false) {
-                println!("    NOT reproducible: a second run made other requests (Math.random, crypto or real time in the app)");
+                println!("    NOT reproducible: a second run made other requests or broke other oracles (Math.random, crypto or real time in the app)");
             }
             println!("    replay: nsh-chaos replay {}", file.display());
         }
@@ -1082,7 +1088,13 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn junit_xml(results: &[Value]) -> String {
+/// How to run a failing seed's scenario again: from its failure file, which also holds a guided run's mutated
+/// scenario (the seed alone would not redraw that one).
+fn replay_hint(out: &Path, seed: u64) -> String {
+    format!("nsh-chaos replay {}", out.join("failures").join(format!("seed-{seed}.json")).display())
+}
+
+fn junit_xml(results: &[Value], out: &Path) -> String {
     let failures = results.iter().filter(|r| r["passed"].as_bool() != Some(true)).count();
     let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let _ = writeln!(x, "<testsuite name=\"nsh-chaos\" tests=\"{}\" failures=\"{failures}\">", results.len());
@@ -1098,14 +1110,14 @@ fn junit_xml(results: &[Value]) -> String {
         let violations = r["violations"].as_array().cloned().unwrap_or_default();
         let first = violations.first().map(|v| format!("{}: {}", v["oracle"].as_str().unwrap_or(""), v["message"].as_str().unwrap_or(""))).unwrap_or_default();
         let body: Vec<String> = violations.iter().map(|v| format!("{} at {}: {}", v["oracle"].as_str().unwrap_or(""), secs(num(v, "t")), v["message"].as_str().unwrap_or(""))).collect();
-        let _ = writeln!(x, "    <failure message=\"{}\">{}\nreplay: nsh-chaos run --seed {seed} --seeds 1</failure>", xml_escape(&first), xml_escape(&body.join("\n")));
+        let _ = writeln!(x, "    <failure message=\"{}\">{}\nreplay: {}</failure>", xml_escape(&first), xml_escape(&body.join("\n")), xml_escape(&replay_hint(out, seed)));
         x.push_str("  </testcase>\n");
     }
     x.push_str("</testsuite>\n");
     x
 }
 
-fn sarif_report(loaded: &Loaded, results: &[Value]) -> Value {
+fn sarif_report(loaded: &Loaded, results: &[Value], out: &Path) -> Value {
     let entry = slash(loaded.config["entry"].as_str().unwrap_or("App.tsx"));
     let mut rules_seen = std::collections::BTreeSet::<String>::new();
     let mut sarif_results = Vec::new();
@@ -1131,7 +1143,7 @@ fn sarif_report(loaded: &Loaded, results: &[Value]) -> Value {
                 "properties": {
                     "seed": seed,
                     "t": num(v, "t"),
-                    "replay": format!("nsh-chaos run --seed {seed} --seeds 1"),
+                    "replay": replay_hint(out, seed),
                 }
             }));
         }

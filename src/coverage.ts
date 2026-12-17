@@ -154,7 +154,7 @@ export function mutateScenario(base: Scenario, cfg: ResolvedConfig, seed: number
       const ep = r.pick(next.episodes);
       if (r.chance(0.5)) {
         ep.p = r.pick([0.3, 0.5, 0.8, 1]);
-      } else if (ep.fault.kind !== "module" && ep.fault.kind !== "offline" && ep.fault.kind !== "storage") {
+      } else if (ep.fault.kind !== "module" && ep.fault.kind !== "offline" && ep.fault.kind !== "storage" && ep.fault.kind !== "ws") {
         const mode = r.pick<CorruptMode>(["partial", "empty", "truncate", "graphql-partial"]);
         ep.fault = { kind: "corrupt", mode };
       }

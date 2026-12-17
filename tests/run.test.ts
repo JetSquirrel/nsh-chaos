@@ -74,6 +74,10 @@ describe("runner", () => {
     const out = await runScenario(resolveConfig({ entry: "./fixtures/render-storm.tsx", probes: { ready: "id:ready" } }), quiet(5_000));
     expect(out.violations.map((v) => v.oracle)).toContain("render-storm");
     expect(out.metrics.maxCommitRate).toBeGreaterThan(120);
+    // A 5 s storm in a 60 s run is still one: the rate is the peak second, not the run's mean.
+    const burst = await runScenario(resolveConfig({ entry: "./fixtures/render-burst.tsx", probes: { ready: "id:ready" } }), quiet(60_000));
+    expect(burst.violations.map((v) => v.oracle)).toContain("render-storm");
+    expect(burst.violations.find((v) => v.oracle === "render-storm")!.t).toBeLessThan(6_000);
   }, 60_000);
 
   test("dependency-isolation catches an optional endpoint outage breaking the core screen", async () => {

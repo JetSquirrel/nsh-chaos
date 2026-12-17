@@ -496,5 +496,7 @@ describe("storage corruption", () => {
     expect(typeof wrongType === "object" && wrongType !== null && !Array.isArray(wrongType)).toBe(false);
     const nullFields = JSON.parse(corruptStorageValue(sample, "null-fields", rng(1))) as Record<string, unknown>;
     expect(Object.keys(nullFields).length < 2 || Object.values(nullFields).some((v) => v === null)).toBe(true);
+    // The value itself is mutated, not wrapped: only its own keys remain.
+    expect(Object.keys(nullFields).every((k) => k === "name" || k === "role")).toBe(true);
   });
 });

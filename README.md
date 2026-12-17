@@ -47,9 +47,9 @@ Every oracle is generic. Thresholds are configurable, and any oracle can be turn
 | `loading-timeout` | the loading view stays up more than 15 s without a break (no request timeout); also activates automatically when any node exposes `accessibilityState.busy = true` | `probes.loading` (or `busy`) |
 | `blank-screen` | no text on screen for more than 5 s | — |
 | `recovery` | after faults stop, the app is not back within 10 s (ready shown, or neither loading nor error) | a probe |
-| `app-crash` / `unhandled-rejection` | an uncaught exception or an unhandled promise rejection reported by the NSH runtime | — |
+| `app-crash` / `unhandled-rejection` | an uncaught exception or an unhandled promise rejection reported by the NSH runtime | `unhandled-rejection`: the `nsh-chaos` CLI (NSH only logs these, and the CLI reads the log; `chaos()` under plain `nsh test` cannot see them) |
 | `event-loop-stall` | JS blocks the event loop past the engine's 2 s budget (NSH interrupts it) | — |
-| `render-storm` / `layout-thrash` | more than 120 commits (or 2,000 layouts) in any second of virtual time via `app.workCounts()`: catches setState loops and layout thrashing | — |
+| `render-storm` / `layout-thrash` | more than 120 commits (or 2,000 layouts) in a second of virtual time (1 s windows) via `app.workCounts()`: catches setState loops and layout thrashing | — |
 | `dependency-isolation` | the app enters `probes.error` while only `optionalTargets` are faulted (non-critical service cascading into core UI) | `optionalTargets`, `probes.error` |
 | `ws-reconnect-storm` / `ws-reconnect-backoff` | more than 5 WebSocket connect attempts to one URL in 1 s, or reconnecting without backoff while handshakes fail or drop | `nsh-chaos/ws` + `wsRoutes` |
 | `telemetry-blindspot` / `telemetry-storm` / `telemetry-trace-gap` / `telemetry-error-context` / `telemetry-span-latency` | core failures occur without error spans/events within `expectWithin`, export rate exceeds `maxRate`/s, failed requests carrying W3C `traceparent` have no matching exported `traceId`, error exports lack `minErrorContextSpans` context, or span duration exceeds `maxSpanDuration` (also feeds OTLP span/edge trees into `--guided` coverage) | `telemetry` |
@@ -67,7 +67,7 @@ cargo install --path cli
 cd my-app
 nsh-chaos init              # writes nsh-chaos.toml: set routes and probes
 nsh-chaos run               # 100 seeds, one nsh test process per core
-nsh-chaos run --guided      # coverage-guided exploration: mutates scenarios that hit new state transitions
+nsh-chaos run --guided      # coverage-guided exploration: mutates scenarios that hit new state transitions (one job by default: with -j N the scenarios depend on N)
 nsh-chaos run --seed 17 -n 1            # one seed
 nsh-chaos replay .nsh-chaos/report/failures/seed-17.json   # its minimized scenario, as a timeline
 nsh-chaos presets
@@ -241,7 +241,7 @@ tests/        the library's tests: `cd tests && nsh test`
 docs/         DESIGN.md: architecture, determinism findings, roadmap
 ```
 
-Requires NSH 0.9 (`nsh` on the PATH or `--nsh`).
+Requires NSH 0.10 (`nsh` on the PATH or `--nsh`).
 
 ## License
 
