@@ -558,7 +558,8 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
     }
   };
 
-  /** Adds the work of the tick that began at `from` and updates the peaks over the last second. Commits all count.
+  /** Adds the work of the tick that began at `from` and updates the peaks over the last second. The work of a tick a
+   * step was taken in does not count: typing a long text or a drag commits once per event, as the user asked.
    * Layouts count only when they keep coming: one commit that mounts a big screen lays out thousands of views once,
    * which is not thrashing. So a tick a step was taken in (the user opened that screen) counts none, and neither
    * does the heaviest tick of the window (the screen a response or a timer brought). */
@@ -567,8 +568,10 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
     if (!w || !lastWork) return;
     const now = net.now;
     const secs = Math.max(1, (now - from) / 1_000); // a sleep step's tick is longer than a second: its mean
-    const layouts = net.stepTick >= from ? 0 : (w.layouts - lastWork.layouts) / secs;
-    workWindow.push({ t: now, commits: (w.commits - lastWork.commits) / secs, layouts });
+    const stepped = net.stepTick >= from;
+    const commits = stepped ? 0 : (w.commits - lastWork.commits) / secs;
+    const layouts = stepped ? 0 : (w.layouts - lastWork.layouts) / secs;
+    workWindow.push({ t: now, commits, layouts });
     lastWork = w;
     while (workWindow[0].t <= now - 1_000) workWindow.shift();
     let c = 0;

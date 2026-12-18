@@ -1,6 +1,7 @@
 // The runner on real (tiny) apps: each fixture breaks one oracle, and the healthy one breaks none.
 import { describe, expect, test } from "nsh/test";
 import { resolveConfig, runAndExplain, runGuided, runScenario, type ChaosConfig, type Scenario } from "nsh-chaos";
+import type { App } from "nsh/test";
 
 /** A scenario with no faults and no steps: what the app does on a healthy network. */
 function quiet(duration = 30_000): Scenario {
@@ -78,6 +79,16 @@ describe("runner", () => {
     const burst = await runScenario(resolveConfig({ entry: "./fixtures/render-burst.tsx", probes: { ready: "id:ready" } }), quiet(60_000));
     expect(burst.violations.map((v) => v.oracle)).toContain("render-storm");
     expect(burst.violations.find((v) => v.oracle === "render-storm")!.t).toBeLessThan(6_000);
+  }, 60_000);
+
+  test("the commits a step makes in its own tick are not a render-storm", async () => {
+    // One step presses 200 times (as a drag sends its moves): 200 commits, all in the tick the step was taken in.
+    const press200 = { custom: "press-200", run: async (app: App) => { for (let i = 0; i < 200; i++) await app.press("id:add"); } };
+    const config = resolveConfig({ entry: "./fixtures/presses.tsx", probes: { ready: "id:ready" }, actions: [press200] });
+    const out = await runScenario(config, { ...quiet(5_000), steps: [{ t: 1_000, step: { custom: "press-200", seed: 1 } }] });
+    expect(out.trace.find((e) => e.type === "step")).toMatchObject({ outcome: "ok" });
+    expect(out.metrics.commits).toBeGreaterThanOrEqual(200);
+    expect(out.violations.map((v) => v.oracle)).not.toContain("render-storm");
   }, 60_000);
 
   test("layout-thrash is layout work that keeps coming, not a big screen mounting", async () => {
