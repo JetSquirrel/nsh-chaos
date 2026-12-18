@@ -1,4 +1,4 @@
-// Renders an unlabeled-role <Input> (like real NSH apps) whose submit crashes on invalid JSON input.
+// Renders an <Input> with no role (like real NSH apps) that shows what was submitted: a11y explore must find, type into and submit it.
 import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
@@ -12,7 +12,7 @@ function App() {
         accessibilityLabel="Server URL"
         placeholder="Server URL"
         value={value()}
-        onChange={(next) => value.set(next)}
+        onChange={(e) => value.set(e.value)}
         onSubmit={() => {
           submitted.set(value());
         }}
