@@ -1,0 +1,38 @@
+# Publishes the website, kept in JetSquirrel/nsh-chaos-site, at https://jetsquirrel.github.io/nsh-chaos/.
+# After changing the site, run: gh workflow run pages.yml -R JetSquirrel/nsh-chaos
+name: Pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/pages.yml]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: JetSquirrel/nsh-chaos-site
+          path: site
+      - run: rm -rf site/.git site/README.md
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+          include-hidden-files: true
+      - id: deployment
+        uses: actions/deploy-pages@v5
