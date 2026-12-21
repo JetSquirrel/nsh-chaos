@@ -17,23 +17,21 @@ interface ClientSink {
 
 const sinks = new Map<number, ClientSink>();
 const bufferedEvents = new Map<number, WsBridgeDownstream[]>();
-let subscribed = false;
 
-function ensureSubscribed(): void {
-  if (subscribed) return;
-  subscribed = true;
-  host.on<WsBridgeDownstream>(WS_HOST_EVENT, (msg) => {
-    if (!msg || typeof msg.connId !== "number") return;
-    const sink = sinks.get(msg.connId);
-    if (!sink) {
-      const q = bufferedEvents.get(msg.connId) ?? [];
-      q.push(msg);
-      bufferedEvents.set(msg.connId, q);
-      return;
-    }
-    dispatchToSink(sink, msg);
-  });
-}
+// Subscribed when the module loads, outside any component: `host.on` ties a listener to the
+// component rendering when it is called, and drops it when that component unmounts. A first
+// socket made while a screen renders would otherwise leave every later socket deaf.
+host.on<WsBridgeDownstream>(WS_HOST_EVENT, (msg) => {
+  if (!msg || typeof msg.connId !== "number") return;
+  const sink = sinks.get(msg.connId);
+  if (!sink) {
+    const q = bufferedEvents.get(msg.connId) ?? [];
+    q.push(msg);
+    bufferedEvents.set(msg.connId, q);
+    return;
+  }
+  dispatchToSink(sink, msg);
+});
 
 function dispatchToSink(sink: ClientSink, msg: WsBridgeDownstream): void {
   if (msg.kind === "open") sink.onOpen();
@@ -79,7 +77,6 @@ export interface ChaosWebSocketLike {
  * WebSocket chaos layer (`wsRoutes` + `ws` fault episodes).
  */
 export function createChaosWebSocket(url: string): ChaosWebSocketLike {
-  ensureSubscribed();
   let readyState = 0; // CONNECTING
   let connId: number | null = null;
   let closedLocally = false;
@@ -187,7 +184,6 @@ export interface ChaosWebSocketConnection {
  * deterministic WebSocket chaos layer.
  */
 export async function connectChaosWebSocket(url: string): Promise<ChaosWebSocketConnection> {
-  ensureSubscribed();
   const res = await bridgeCall<{ connId: number; ok: boolean; error?: string }>("/connect", { url });
   if (!res.ok) {
     throw new Error(res.error ?? "websocket handshake rejected");

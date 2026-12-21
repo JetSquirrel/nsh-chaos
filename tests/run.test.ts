@@ -406,6 +406,19 @@ describe("runner", () => {
     expect(out.coverage).toContain("ws:ws://api.test/ws:ws:drop");
   }, 60_000);
 
+  test("a socket opens after the screen that made the first one is gone", async () => {
+    const out = await runScenario(
+      resolveConfig({
+        entry: "./fixtures/ws-remount.tsx",
+        wsRoutes: { "ws://api.test/ws": { onOpen: (ws) => ws.send("hello") } },
+        probes: { loading: "id:loading", ready: "id:ready" },
+      }),
+      quiet(5_000),
+    );
+    expect(out.violations).toEqual([]);
+    expect(out.metrics.wsConnects).toBe(2);
+  }, 60_000);
+
   test("telemetry verification passes when OTLP error spans are exported and catches blindspots", async () => {
     const failOnce: Scenario = {
       ...quiet(10_000),
