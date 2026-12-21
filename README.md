@@ -49,6 +49,7 @@ Every oracle is generic. Thresholds are configurable, and any oracle can be turn
 | `recovery` | after faults stop, the app is not back within 10 s (ready shown, or neither loading nor error) | a probe |
 | `app-crash` / `unhandled-rejection` | an uncaught exception or an unhandled promise rejection reported by the NSH runtime | `unhandled-rejection`: the `nsh-chaos` CLI (NSH only logs these, and the CLI reads the log; `chaos()` under plain `nsh test` cannot see them) |
 | `event-loop-stall` | JS blocks the event loop past the engine's 2 s budget (NSH interrupts it) | — |
+| `no-result` | the seed never reported a result: its `nsh test` process died (an abort or crash in the engine) or the seed ran out of time. The summary names the exit signal or code and the process's last line of output | the `nsh-chaos` CLI |
 | `render-storm` / `layout-thrash` | more than 120 commits (or 2,000 repeated layouts) in any second of virtual time via `app.workCounts()`: catches setState loops and layout thrashing. One heavy commit (a big screen mounting) is not thrashing: the ticks steps are taken in and the heaviest tick of the second count no layouts | — |
 | `dependency-isolation` | the app enters `probes.error` while only `optionalTargets` are faulted (non-critical service cascading into core UI) | `optionalTargets`, `probes.error` |
 | `ws-reconnect-storm` / `ws-reconnect-backoff` | more than 5 WebSocket connect attempts to one URL in 1 s, or reconnecting without backoff while handshakes fail or drop | `nsh-chaos/ws` + `wsRoutes` |
