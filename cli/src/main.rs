@@ -549,7 +549,7 @@ impl RejectionTracker {
 /// Runs each runner file in an `nsh test` process of its own, all at once, calling `on_result` for each
 /// scenario's result as it comes. (`nsh test <dir>` only finds tests in an app's root, which would run the
 /// app's own tests too; one process per file keeps the run to the runners.)
-fn nsh_test(nsh: &Option<String>, target: Option<&str>, loaded: &Loaded, shards: usize, verbose: bool, mut on_result: impl FnMut(Value)) -> Result<(bool, String), Fail> {
+fn nsh_test(nsh: &Option<String>, target: Option<&str>, loaded: &Loaded, shards: usize, verbose: bool, mut on_result: impl FnMut(Value)) -> Result<(Vec<std::process::ExitStatus>, String), Fail> {
     let program = nsh.clone().unwrap_or_else(|| "nsh".into());
     let capture_rejections = loaded
         .config
@@ -602,11 +602,11 @@ fn nsh_test(nsh: &Option<String>, target: Option<&str>, loaded: &Loaded, shards:
     for tracker in &mut trackers {
         tracker.finish(capture_rejections, &mut on_result);
     }
-    let mut ok = true;
+    let mut statuses = Vec::new();
     for mut child in children {
-        ok &= child.wait().map_err(|e| e.to_string())?.success();
+        statuses.push(child.wait().map_err(|e| e.to_string())?);
     }
-    Ok((ok, other))
+    Ok((statuses, other))
 }
 
 // ----- run -----
@@ -617,6 +617,55 @@ fn num(v: &Value, key: &str) -> f64 {
 
 fn secs(ms: f64) -> String {
     format!("{:.2}s", ms / 1000.0)
+}
+
+/// A failed result for a seed `nsh test` never reported: its process died (a crash in the engine,
+/// a signal) or the seed ran out of time. The run must not pass without it.
+fn no_result(seed: u64, status: &std::process::ExitStatus, output: &str, shard: usize) -> Value {
+    let prefix = format!("[shard {shard}] ");
+    let last = output
+        .lines()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("");
+    let how = exit_description(status);
+    let mut message = format!("no result: the nsh test process running this seed {how} before reporting it");
+    if !last.is_empty() {
+        message.push_str(&format!("; its last output: {last}"));
+    }
+    json!({
+        "seed": seed,
+        "passed": false,
+        "violations": [{ "oracle": "no-result", "t": 0, "message": message }],
+        "scenario": { "seed": seed, "presets": [] },
+        "metrics": {},
+        "coverage": [],
+        "trace": [],
+    })
+}
+
+fn exit_description(status: &std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            let name = match sig {
+                6 => " (SIGABRT, an abort in the engine)",
+                9 => " (SIGKILL)",
+                11 => " (SIGSEGV, a crash in the engine)",
+                15 => " (SIGTERM)",
+                _ => "",
+            };
+            return format!("was killed by signal {sig}{name}");
+        }
+    }
+    match status.code() {
+        Some(0) => "ended".to_string(),
+        Some(code) => format!("exited with code {code}"),
+        None => "ended abnormally".to_string(),
+    }
 }
 
 fn check_seed_completeness(results: &[Value], first: u64, count: u64) -> (usize, usize, usize) {
@@ -671,7 +720,7 @@ fn run(args: RunArgs) -> Result<bool, Fail> {
     let started = Instant::now();
     let mut results: Vec<Value> = Vec::new();
     let mut line_len = 0;
-    let (ok, output) = nsh_test(&args.common.nsh, None, &loaded, jobs, args.common.verbose, |r| {
+    let (statuses, output) = nsh_test(&args.common.nsh, None, &loaded, jobs, args.common.verbose, |r| {
         if !args.common.verbose {
             print!("{}", if r["passed"].as_bool() == Some(true) { "." } else { "F" });
             line_len += 1;
@@ -690,8 +739,22 @@ fn run(args: RunArgs) -> Result<bool, Fail> {
         cleanup(&work);
     }
     if results.is_empty() {
+        let ok = statuses.iter().all(|s| s.success());
         return Err(format!("nsh test reported no scenario results{}:\n{}", if ok { "" } else { " and failed" }, output.trim_end()));
     }
+    // A seed with no result failed: its test process died, or it never finished.
+    let reported: std::collections::BTreeSet<u64> = results.iter().filter_map(|r| r["seed"].as_u64()).collect();
+    let unreported: Vec<Value> = (first..first + count)
+        .filter(|seed| !reported.contains(seed))
+        .map(|seed| {
+            let shard = ((seed - first) as usize) % jobs;
+            no_result(seed, &statuses[shard], &output, shard)
+        })
+        .collect();
+    if !unreported.is_empty() && !args.common.verbose {
+        println!("{}", "F".repeat(unreported.len()));
+    }
+    results.extend(unreported);
     results.sort_by_key(|r| r["seed"].as_u64().unwrap_or(0));
     let wall = started.elapsed().as_secs_f64();
     let report = summarize(&loaded, &results, &out, wall)?;
@@ -906,6 +969,11 @@ fn summarize(loaded: &Loaded, results: &[Value], out: &Path, wall: f64) -> Resul
         if shown < 10 {
             let oracles: Vec<&str> = r["violations"].as_array().into_iter().flatten().filter_map(|v| v["oracle"].as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
             println!("\n  seed {seed}  {}", oracles.join(", "));
+            if oracles == ["no-result"] {
+                println!("    rerun it alone to see why: nsh-chaos run {} --seed {seed} -n 1 --no-shrink -v", loaded.app_dir.display());
+                failures.push(json!({ "seed": seed, "violations": r["violations"], "file": file.display().to_string() }));
+                continue;
+            }
             println!("    presets: {}", r["scenario"]["presets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
             if let Some(m) = r.get("minimized") {
                 let orig_dur = num(&r["scenario"], "duration");
@@ -1440,6 +1508,21 @@ mod tests {
         fs::create_dir_all(build_dir.join(".nsh").join("test").join("build")).unwrap();
         assert!(has_native_modules(&build_dir));
         let _ = fs::remove_dir_all(&build_dir);
+    }
+
+    #[test]
+    fn a_seed_with_no_result_fails_and_says_why() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = "[shard 0] ok\n[shard 1] Assertion failed: JS_FreeRuntime\n[shard 1] \n";
+        let aborted = std::process::ExitStatus::from_raw(6); // killed by SIGABRT
+        let r = no_result(4, &aborted, output, 1);
+        assert_eq!(r["passed"], json!(false));
+        assert_eq!(r["violations"][0]["oracle"], json!("no-result"));
+        let message = r["violations"][0]["message"].as_str().unwrap();
+        assert!(message.contains("signal 6 (SIGABRT"), "{message}");
+        assert!(message.ends_with("its last output: Assertion failed: JS_FreeRuntime"), "{message}");
+        let failed = std::process::ExitStatus::from_raw(1 << 8); // exit code 1
+        assert!(no_result(2, &failed, "", 0)["violations"][0]["message"].as_str().unwrap().contains("exited with code 1"));
     }
 
     #[test]
