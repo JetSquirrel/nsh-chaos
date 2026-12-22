@@ -81,6 +81,16 @@ pub struct BlackboxArgs {
     /// Seconds of ≥90% CPU in a row that count as a spin (0 turns the oracle off).
     #[arg(long, default_value_t = 10)]
     cpu_spin: u64,
+    /// Also snapshot and restore this file or folder (repeatable). The app's own data under ~/Library and its
+    /// preferences are included by default for a `.app`.
+    #[arg(long = "state", value_name = "PATH")]
+    state: Vec<PathBuf>,
+    /// Do not snapshot or restore the app's state: each seed starts where the last one left it.
+    #[arg(long)]
+    no_state: bool,
+    /// Put back the app's state saved by a run that was interrupted before it could, then exit.
+    #[arg(long)]
+    restore_state: bool,
     /// Print the app's log as it runs.
     #[arg(short, long)]
     verbose: bool,
@@ -623,6 +633,7 @@ impl Drop for Mounted {
 struct Target {
     exe: PathBuf,
     label: String,
+    bundle_id: Option<String>,
     _mount: Option<Mounted>,
 }
 
@@ -642,7 +653,7 @@ fn bundle_target(app: &Path, mount: Option<Mounted>) -> Result<Target, Fail> {
     let version = plist_value(&plist, "CFBundleShortVersionString").unwrap_or_default();
     let name = app.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let label = if id.is_empty() { name } else { format!("{name} ({id} {version})").replace(" )", ")") };
-    Ok(Target { exe, label, _mount: mount })
+    Ok(Target { exe, label, bundle_id: (!id.is_empty()).then_some(id), _mount: mount })
 }
 
 fn find_app(dir: &Path) -> Option<PathBuf> {
@@ -694,7 +705,7 @@ fn resolve(app: &Path) -> Result<Target, Fail> {
     if ext == "app" || app.join("Contents/Info.plist").exists() {
         return bundle_target(app, None);
     }
-    Ok(Target { exe: app.to_path_buf(), label: app.display().to_string(), _mount: None })
+    Ok(Target { exe: app.to_path_buf(), label: app.display().to_string(), bundle_id: None, _mount: None })
 }
 
 #[derive(Default)]
@@ -756,17 +767,25 @@ fn sample(pid: u32, proxy_port: u16, t0: Instant, watch: Arc<Mutex<Watch>>, done
     })
 }
 
+/// Signals the app's whole process group (it was started in one of its own), so helpers it spawned go too.
+fn signal_group(child: &Child, signal: &str) {
+    let _ = Command::new("kill").args([signal, "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
+}
+
+/// Asks the app to quit, and kills it after 5 s; then makes sure nothing of its process group is left.
 fn stop_child(child: &mut Child) -> Option<std::process::ExitStatus> {
-    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    signal_group(child, "-TERM");
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut status = None;
     while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Some(status);
+        if let Ok(Some(s)) = child.try_wait() {
+            status = Some(s);
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.kill();
-    child.wait().ok()
+    signal_group(child, "-KILL");
+    status.or_else(|| child.wait().ok())
 }
 
 struct Outcome {
@@ -808,6 +827,8 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("--env {kv}: expected KEY=VALUE"))?;
         cmd.env(k, v);
     }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", target.exe.display()))?;
     let watch = Arc::new(Mutex::new(Watch::default()));
     let readers = [
@@ -820,6 +841,10 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
     let deadline = t0 + Duration::from_millis(scenario.duration);
     let mut early_exit = None;
     while Instant::now() < deadline {
+        // Ctrl-C reaches the app too, so check it first: its exit is then not the app's doing.
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            break;
+        }
         if let Ok(Some(status)) = child.try_wait() {
             early_exit = Some((t0.elapsed().as_millis() as u64, exit_description(&status)));
             break;
@@ -829,10 +854,17 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
     done.store(true, Ordering::Relaxed);
     if early_exit.is_none() {
         stop_child(&mut child);
+    } else {
+        // The app is gone; helpers it left behind would keep its output open.
+        signal_group(&child, "-KILL");
     }
+    let interrupted = INTERRUPTED.load(Ordering::Relaxed);
     let _ = sampler.join();
-    for r in readers {
-        let _ = r.join();
+    // A process outside the group (one that started its own) may still hold the app's output open: stop
+    // waiting for its last lines after 2 s.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !readers.iter().all(|r| r.is_finished()) {
+        thread::sleep(Duration::from_millis(20));
     }
     // Let the relays see the app's sockets close, then stop the proxy.
     thread::sleep(Duration::from_millis(300));
@@ -843,7 +875,234 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
     conns.sort_by_key(|c| (c.t, c.id));
     let peak_open = *proxy.peak_open.lock().unwrap();
     let watch = Arc::try_unwrap(watch).map(|m| m.into_inner().unwrap()).unwrap_or_default();
+    if interrupted {
+        return Err("interrupted".into());
+    }
     Ok(Outcome { conns, peak_open, watch, early_exit })
+}
+
+// ----- the app's state: saved before the run, put back before each seed and after the last -----
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, PartialEq)]
+enum StateKind {
+    /// A file or folder.
+    Path(PathBuf),
+    /// A preferences domain, through `defaults`: cfprefsd caches preferences, so writing the plist file behind
+    /// its back does not stick.
+    Defaults(String),
+}
+
+struct StateItem {
+    kind: StateKind,
+    existed: bool,
+}
+
+/// The app's state as it was before the run, kept in a folder of its own outside the report, so an interrupted
+/// run can still put it back (`--restore-state`). `manifest.json` is written last: a folder without one holds
+/// no complete snapshot.
+struct Snapshot {
+    dir: PathBuf,
+    items: Vec<StateItem>,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+fn snapshot_dir(key: &str) -> PathBuf {
+    let base = if cfg!(target_os = "macos") { home().join("Library/Application Support/nsh-chaos/state") } else { home().join(".local/share/nsh-chaos/state") };
+    base.join(key.replace(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')), "_"))
+}
+
+/// Where a macOS app keeps its own data. Places that do not exist yet are listed too: one the run creates is
+/// removed again.
+fn default_state(bundle_id: &str) -> Vec<StateKind> {
+    let lib = home().join("Library");
+    let mut kinds: Vec<StateKind> =
+        ["Application Support", "Caches", "HTTPStorages", "WebKit", "Containers"].iter().map(|d| StateKind::Path(lib.join(d).join(bundle_id))).collect();
+    kinds.push(StateKind::Path(lib.join("Saved Application State").join(format!("{bundle_id}.savedState"))));
+    kinds.push(StateKind::Defaults(bundle_id.to_string()));
+    kinds
+}
+
+fn exists(p: &Path) -> bool {
+    p.symlink_metadata().is_ok()
+}
+
+fn remove_path(p: &Path) -> std::io::Result<()> {
+    match p.symlink_metadata() {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p),
+        Ok(_) => fs::remove_file(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = from.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
+    } else if meta.is_dir() {
+        fs::create_dir_all(to)?;
+        fs::set_permissions(to, meta.permissions())?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+fn tree_size(p: &Path) -> u64 {
+    match p.symlink_metadata() {
+        Ok(m) if m.is_dir() => fs::read_dir(p).map(|d| d.flatten().map(|e| tree_size(&e.path())).sum()).unwrap_or(0),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
+fn defaults(args: &[&str]) -> bool {
+    Command::new("defaults").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+impl Snapshot {
+    fn saved(&self, i: usize) -> PathBuf {
+        self.dir.join(i.to_string())
+    }
+
+    fn take(dir: &Path, kinds: &[StateKind]) -> Result<Snapshot, Fail> {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut snap = Snapshot { dir: dir.to_path_buf(), items: Vec::new() };
+        for (i, kind) in kinds.iter().enumerate() {
+            let saved = snap.saved(i);
+            let existed = match kind {
+                StateKind::Path(p) => {
+                    let existed = exists(p);
+                    if existed
+                        && let Err(e) = copy_tree(p, &saved)
+                    {
+                        let _ = fs::remove_dir_all(dir);
+                        return Err(format!("could not save {}: {e} (leave it out with --no-state, or name what to save with --state)", p.display()));
+                    }
+                    existed
+                }
+                StateKind::Defaults(domain) => {
+                    let existed = defaults(&["read", domain]);
+                    if existed && !defaults(&["export", domain, &saved.display().to_string()]) {
+                        let _ = fs::remove_dir_all(dir);
+                        return Err(format!("could not save the preferences of {domain} (defaults export failed)"));
+                    }
+                    existed
+                }
+            };
+            snap.items.push(StateItem { kind: kind.clone(), existed });
+        }
+        let manifest = json!({
+            "items": snap.items.iter().map(|it| match &it.kind {
+                StateKind::Path(p) => json!({ "path": p.display().to_string(), "existed": it.existed }),
+                StateKind::Defaults(d) => json!({ "defaults": d, "existed": it.existed }),
+            }).collect::<Vec<_>>(),
+        });
+        fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).unwrap()).map_err(|e| e.to_string())?;
+        Ok(snap)
+    }
+
+    fn load(dir: &Path) -> Result<Option<Snapshot>, Fail> {
+        let Ok(text) = fs::read_to_string(dir.join("manifest.json")) else { return Ok(None) };
+        let manifest: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", dir.join("manifest.json").display()))?;
+        let items = manifest["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|it| {
+                let kind = match (it["path"].as_str(), it["defaults"].as_str()) {
+                    (Some(p), _) => StateKind::Path(PathBuf::from(p)),
+                    (None, Some(d)) => StateKind::Defaults(d.to_string()),
+                    _ => return Err(format!("{}: an item names no path or domain", dir.display())),
+                };
+                Ok(StateItem { kind, existed: it["existed"].as_bool().unwrap_or(false) })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(Snapshot { dir: dir.to_path_buf(), items }))
+    }
+
+    /// Puts every item back as it was; what did not exist is removed.
+    fn restore(&self) -> Result<(), Fail> {
+        let mut errors = Vec::new();
+        for (i, it) in self.items.iter().enumerate() {
+            let saved = self.saved(i);
+            match &it.kind {
+                StateKind::Path(p) => {
+                    let result = remove_path(p).and_then(|_| if it.existed { copy_tree(&saved, p) } else { Ok(()) });
+                    if let Err(e) = result {
+                        errors.push(format!("{}: {e}", p.display()));
+                    }
+                }
+                StateKind::Defaults(domain) => {
+                    // `defaults import` merges, so empty the domain first.
+                    defaults(&["delete", domain]);
+                    if it.existed && !defaults(&["import", domain, &saved.display().to_string()]) {
+                        errors.push(format!("the preferences of {domain}: defaults import failed"));
+                    }
+                }
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+
+    fn size(&self) -> u64 {
+        tree_size(&self.dir)
+    }
+
+    fn discard(self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Instances of the app already running: a new one may hand off to them, and both read and write the same
+/// data, so the run would test the wrong process and restoring the state would pull it from under them.
+fn running_instances(target: &Target) -> Vec<String> {
+    let Some(name) = target.exe.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
+    let mut pids = BTreeSet::new();
+    let mut ask = |args: &[&str]| {
+        if let Ok(o) = Command::new("pgrep").args(args).output() {
+            pids.extend(String::from_utf8_lossy(&o.stdout).split_whitespace().map(str::to_string));
+        }
+    };
+    ask(&["-x", &name]);
+    if target.bundle_id.is_some() {
+        // Process names are cut at 16 characters: match a bundle's executable by its path too.
+        let escaped: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("\\{c}") }).collect();
+        ask(&["-f", &format!("/Contents/MacOS/{escaped}( |$)")]);
+    }
+    pids.into_iter().collect()
+}
+
+fn refuse_if_running(target: &Target) -> Result<(), Fail> {
+    let pids = running_instances(target);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    let name = target.exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    Err(format!(
+        "{name} is already running (pid {}): quit it first. Instances share the app's data and a new one may hand off to the running one, so the run would test the wrong process",
+        pids.join(", ")
+    ))
+}
+
+fn human_bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / 1024.0),
+        n => format!("{n} B"),
+    }
 }
 
 // ----- oracles -----
@@ -1145,18 +1404,60 @@ pub fn run(args: BlackboxArgs) -> Result<bool, Fail> {
         cpu_spin: args.cpu_spin,
     };
     let target = resolve(&args.app)?;
+    let key = target.bundle_id.clone().unwrap_or_else(|| target.exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let snap_dir = snapshot_dir(&key);
+    if args.restore_state {
+        let snap = Snapshot::load(&snap_dir)?.ok_or_else(|| format!("no saved state to put back ({} holds none)", snap_dir.display()))?;
+        refuse_if_running(&target)?;
+        snap.restore()?;
+        println!("put back the app's state saved before the interrupted run ({} items)", snap.items.len());
+        snap.discard();
+        return Ok(true);
+    }
+    if Snapshot::load(&snap_dir)?.is_some() {
+        return Err(format!(
+            "a run was interrupted before it put the app's state back. What it saved is in {}.\n  put it back:  nsh-chaos blackbox {} --restore-state\n  or keep the app's state as it is now: delete that folder",
+            snap_dir.display(),
+            args.app.display()
+        ));
+    }
+    refuse_if_running(&target)?;
+    let mut kinds = Vec::new();
+    if !args.no_state {
+        if let Some(id) = &target.bundle_id {
+            kinds.extend(default_state(id));
+        }
+        for p in &args.state {
+            let p = if p.is_absolute() { p.clone() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(p) };
+            kinds.push(StateKind::Path(p));
+        }
+    }
+    let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed));
+    let snapshot = if kinds.is_empty() { None } else { Some(Snapshot::take(&snap_dir, &kinds)?) };
+    let result = run_seeds(&args, &target, &limits, &presets, snapshot.as_ref());
+    if let Some(snap) = snapshot {
+        if let Err(e) = snap.restore() {
+            return Err(format!(
+                "could not put the app's state back: {e}\n  what was saved before the run is in {}: nsh-chaos blackbox {} --restore-state",
+                snap.dir.display(),
+                args.app.display()
+            ));
+        }
+        snap.discard();
+    }
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        println!("\n  interrupted: the app's state is back as it was before the run");
+    }
+    result
+}
+
+fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&'static str], snapshot: Option<&Snapshot>) -> Result<bool, Fail> {
     let out = args.out.clone();
     let _ = fs::remove_dir_all(out.join("failures"));
     let _ = fs::remove_dir_all(out.join("traces"));
     fs::create_dir_all(out.join("failures")).map_err(|e| format!("{}: {e}", out.display()))?;
     fs::create_dir_all(out.join("traces")).map_err(|e| e.to_string())?;
 
-    if let Some(name) = target.exe.file_name().map(|n| n.to_string_lossy().to_string()) {
-        let others = Command::new("pgrep").args(["-x", &name]).output().map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
-        if !others.is_empty() {
-            println!("  warning: {name} is already running (pid {}): instances share the app's data and may hand off to each other; quit it for a clean run", others.join(", "));
-        }
-    }
     let (first, count) = (args.seed, args.seeds.max(1));
     println!(
         "nsh-chaos blackbox · {count} scenarios (seeds {first}–{}) · {} s each, real time · {}",
@@ -1165,17 +1466,34 @@ pub fn run(args: BlackboxArgs) -> Result<bool, Fail> {
         target.label
     );
     println!("  connection-level only: HTTPS stays encrypted, so faults and oracles see hosts and timing, not URLs");
+    match snapshot {
+        Some(snap) => {
+            let present = snap.items.iter().filter(|it| it.existed).count();
+            println!("  app state: {present} places saved ({}), put back before each seed and after the run", human_bytes(snap.size()));
+        }
+        None => println!("  app state: not saved (each seed starts where the last one left it)"),
+    }
     let started = Instant::now();
     let mut results: Vec<Value> = Vec::new();
     let mut seen_hosts: BTreeMap<String, usize> = BTreeMap::new();
     let mut bypass_all: BTreeSet<String> = BTreeSet::new();
     let mut urls_in_log: BTreeMap<String, usize> = BTreeMap::new();
     for seed in first..first + count {
-        let scenario = draw_scenario(seed, args.duration * 1000, args.recovery * 1000, &presets);
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            return Err("interrupted".into());
+        }
+        if seed > first {
+            // Someone may have opened the app between seeds.
+            refuse_if_running(target)?;
+            if let Some(snap) = snapshot {
+                snap.restore().map_err(|e| format!("could not put the app's state back before seed {seed}: {e}"))?;
+            }
+        }
+        let scenario = draw_scenario(seed, args.duration * 1000, args.recovery * 1000, presets);
         let seed32 = hash32(&["nsh-chaos-blackbox-conn", &seed.to_string()]);
-        let outcome = run_scenario(&args, &target, &scenario, seed32)?;
-        let mut violations = check_conns(&limits, &outcome.conns, outcome.peak_open);
-        violations.extend(check_process(&limits, &outcome));
+        let outcome = run_scenario(args, target, &scenario, seed32)?;
+        let mut violations = check_conns(limits, &outcome.conns, outcome.peak_open);
+        violations.extend(check_process(limits, &outcome));
         violations.sort_by_key(|v| v["t"].as_u64().unwrap_or(0));
         let passed = violations.is_empty();
         print!("{}", if passed { "." } else { "F" });
@@ -1443,6 +1761,61 @@ mod tests {
         let conns: Vec<Conn> = (0..8).map(|i| conn(i, i * 510, i * 510 + 10, true)).collect();
         let v = check_conns(&limits(), &conns, (1, 0));
         assert!(v.iter().any(|v| v["oracle"] == "reconnect-backoff"), "{v:?}");
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nsh-chaos-bb-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_snapshot_puts_files_back_and_removes_what_the_run_added() {
+        let root = scratch("state");
+        let app = root.join("app");
+        fs::create_dir_all(app.join("drafts")).unwrap();
+        fs::write(app.join("storage.json"), "before").unwrap();
+        fs::write(app.join("drafts/1.txt"), "draft").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("storage.json", app.join("link")).unwrap();
+        let fresh = root.join("created-by-the-run");
+        let snap = Snapshot::take(&root.join("snap"), &[StateKind::Path(app.clone()), StateKind::Path(fresh.clone())]).unwrap();
+
+        fs::write(app.join("storage.json"), "after").unwrap();
+        fs::remove_dir_all(app.join("drafts")).unwrap();
+        fs::write(app.join("new.lock"), "").unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+
+        // A later process finds the snapshot from its manifest alone.
+        let loaded = Snapshot::load(&root.join("snap")).unwrap().unwrap();
+        loaded.restore().unwrap();
+        assert_eq!(fs::read_to_string(app.join("storage.json")).unwrap(), "before");
+        assert_eq!(fs::read_to_string(app.join("drafts/1.txt")).unwrap(), "draft");
+        assert!(!app.join("new.lock").exists());
+        assert!(!exists(&fresh), "what did not exist before the run is removed");
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(app.join("link")).unwrap(), PathBuf::from("storage.json"));
+        snap.discard();
+        assert!(Snapshot::load(&root.join("snap")).unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_snapshot_puts_preferences_back_exactly() {
+        let domain = format!("dev.nsh-chaos.test-{}", std::process::id());
+        assert!(defaults(&["write", &domain, "kept", "-int", "1"]));
+        let root = scratch("prefs");
+        let snap = Snapshot::take(&root.join("snap"), &[StateKind::Defaults(domain.clone())]).unwrap();
+        assert!(defaults(&["write", &domain, "added", "-int", "2"]));
+        assert!(defaults(&["delete", &domain, "kept"]));
+        snap.restore().unwrap();
+        assert!(defaults(&["read", &domain, "kept"]));
+        assert!(!defaults(&["read", &domain, "added"]), "import alone would have kept the added key");
+        defaults(&["delete", &domain]);
+        snap.discard();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
