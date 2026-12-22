@@ -120,6 +120,47 @@ crates, ~6 MB bundle, WebSocket + HTTP transport, desktop/phone layouts):
     not listed in manual `[[actions]]` (e.g. surfacing a null-safety `app-crash` on an inbox screen and shrinking
     it to a single 0.00 s click in 1.00 s of virtual time).
 
+## Black box: a built app
+
+`nsh-chaos blackbox` (`cli/src/blackbox.rs`) tests a build when there is no source to open under `nsh test`. It
+shares the idea (a seed draws a fault schedule, generic oracles judge the run) and little else: the seam is the
+app's proxy settings, not NSH's test host.
+
+```
+ seed ──► draw_scenario ──► episodes ──► run_scenario ──────────────► check_conns, check_process ──► report
+           presets                        launch the app with *_PROXY     connections, log, CPU
+                                          set to a local fault proxy
+```
+
+| | `run` | `blackbox` |
+|---|---|---|
+| time | virtual, about 150× real time per core | real, one seed after another |
+| unit of a fault | a request | a connection |
+| the screen and the user | probes, actions | none |
+| a failing seed | re-run, minimized, replayed | the same fault schedule can be run again; the failure may not come back |
+
+Choices, and why:
+
+- **No TLS interception.** The proxy tunnels `CONNECT` and never decrypts. An app that ships its own root
+  certificates would reject an intercepting proxy's certificate, and a test that needs the app changed is no
+  longer a test of the build. The cost: a request storm inside one HTTP/2 connection is invisible.
+- **Bursts, not raw rates.** Connections opened within 100 ms of each other are one burst. The rate oracles leave
+  out each second's biggest burst, and backoff counts a burst as one attempt. Without this, an app that opens 13
+  connections as it starts fails every seed.
+- **Growth is required only of quick retries.** Waits must grow only while each is under 1 s (5 s in `run`).
+  Slower gaps between connections to one host are as likely independent requests as one request's retries.
+- **State is saved and put back.** A real app writes to disk, so seed 2 would otherwise start from what seed 1
+  left. The manifest is written last, so a half-written snapshot is never restored. Preferences are deleted and
+  then imported, because `defaults import` merges keys.
+- **One instance only.** A second launch may hand off to the running app, and both would share the data being put
+  back, so an open app stops the run.
+- **A process group per seed.** Helpers the app spawned are stopped with it; one left behind kept the app's output
+  open and hung the run.
+
+Known limits: only traffic that honors the proxy variables meets faults (connections seen going around the proxy
+are listed); the server's side of the state and the keychain are not restored; default state locations are known
+only for a macOS `.app`.
+
 ## Performance
 
 A 60 s scenario on a 50 ms tick (1,200 clock steps plus probes) takes about 0.4 s of wall time per `nsh test`
@@ -141,6 +182,10 @@ reproducibility re-run plus minimization take 10–40 extra runs (`shrink.maxRun
   dependency-isolation oracle, Resiliency Score reporting, `replay --target <platform> --screenshot`,
   fine-grained shrinking (ddmin + duration binary search + fault-window narrowing + step shifting),
   coverage-guided scenario mutation (`--guided`, `runGuided`), and SARIF 2.1.0 output (`--sarif`).
+- **Done since 0.2**: `nsh-chaos blackbox`, connection faults against a built app, with its state saved and put
+  back around every seed; a seed with no result fails the run (`no-result`).
 - **Next**:
+  - screen checks for black-box runs through the macOS Accessibility API, if NSH exposes `testID`s there (not yet
+    verified)
   - an `untrusted-module` preset for TSX modules loaded at run time (`.nshpkg`), under host resource quotas
   - the upstream `nsh/test` additions above
