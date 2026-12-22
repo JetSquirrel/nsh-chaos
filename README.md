@@ -261,10 +261,25 @@ What it cannot do, against `nsh-chaos run`, and says so in every report:
   so a rerun may not fail again, and there is no minimization.
 - **No screen and no user.** No probes (loading, error, blank screen, recovery) and no actions: the app sits
   where it opens. A signed-out app makes few connections; the app's own data and keychain are used as they
-  are, so sign in once by hand and the runs exercise the signed-in app (against its real backend). Quit the
-  app first: the run warns when another instance is open, since instances share that data.
+  are, so sign in once by hand and the runs exercise the signed-in app (against its real backend).
 - **Only traffic that honors the proxy variables.** Each run samples the process's TCP connections, and lists
   any that went around the proxy (no faults reached them).
+
+**Every seed starts from the same state.** Before the first seed the app's data is saved, and it is put back
+before each seed and after the run, so what one seed wrote (a cache, a draft, a refreshed session) does not
+change the next, and the app is left as it was. For a `.app` this is its folders under `~/Library`
+(`Application Support`, `Caches`, `HTTPStorages`, `WebKit`, `Containers`, `Saved Application State`, each
+named by the bundle id) and its preferences (through `defaults`); folders the run creates are removed again.
+`--state PATH` adds a file or folder, `--no-state` turns this off. The keychain is not touched.
+
+The run refuses to start while the app is open, and stops if it is opened between seeds: a new instance may
+hand off to the running one, and both share the data being put back. Ctrl-C (or SIGTERM) stops the app and
+puts the state back first. If the run is killed before it can, the next one refuses and says where the saved
+state is: `nsh-chaos blackbox <app> --restore-state` puts it back. The saved copy lives in
+`~/Library/Application Support/nsh-chaos/state/` and is removed once restored; it holds the app's private
+data, so keep it local.
+
+The app runs in a process group of its own, and the whole group is stopped after each seed, helpers included.
 
 The report goes to `.nsh-chaos/blackbox/`: `report.json`, and per seed a JSON trace (connections, faults,
 log lines, CPU/RSS samples) and a readable `timeline.txt`.
