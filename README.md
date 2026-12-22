@@ -11,6 +11,9 @@ keeping the real code and replacing only time, the network and the user. NSH's h
 provides the pieces: a manual clock, route functions for every request, lifecycle and network-state events,
 and a JS watchdog. So nsh-chaos runs any NSH app as it is, with no changes to the framework or the app.
 
+Only have a build? [`nsh-chaos blackbox`](#black-box-a-built-app-no-source) runs a `.app`, a `.dmg` or an
+executable through connection faults, in real time and with fewer checks.
+
 ```
 $ nsh-chaos run examples/retry-storm -n 40
 nsh-chaos · 40 scenarios (seeds 1–40) · 4 jobs · C:\proj\nsh-chaos\examples\retry-storm
@@ -72,6 +75,7 @@ nsh-chaos run --guided      # coverage-guided exploration: mutates scenarios tha
 nsh-chaos run --seed 17 -n 1            # one seed
 nsh-chaos replay .nsh-chaos/report/failures/seed-17.json   # its minimized scenario, as a timeline
 nsh-chaos presets
+nsh-chaos blackbox MyApp.app            # a built app, no source needed (see "Black box" below)
 ```
 
 A minimal `nsh-chaos.toml` (schema: [`schema/nsh-chaos.schema.json`](schema/nsh-chaos.schema.json)):
