@@ -227,6 +227,48 @@ Not controlled, and reported rather than hidden:
 - **Simulation is not production.** Headless NSH runs the real engine, layout and JS, but not a device's
   network stack, renderer or memory pressure. `blank-screen` sees text, not pixels.
 
+## Black box: a built app, no source
+
+When all you have is a build, `nsh-chaos blackbox` runs it as it ships: a `.app`, a `.dmg` (mounted read-only,
+or used where it is already mounted) or any executable.
+
+```sh
+nsh-chaos blackbox ~/Downloads/MyApp.dmg -n 5 --duration 60
+nsh-chaos blackbox MyApp.app --preset outage,slow-loris --target '*.example.com'
+```
+
+The app starts with `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` pointing at a proxy the command runs, and a seed
+draws a schedule of connection faults (`nsh-chaos presets` lists them: resets, 502 refusals, delays,
+blackholes, stalls, throttling, mid-stream cuts). Each seed is one real run of the app, one after another.
+
+What it judges:
+
+| Oracle | Fails when |
+|---|---|
+| `host-connect-rate` / `total-connect-rate` | more than 10 connections to one host (30 in all) are opened in any second, besides that second's biggest burst (connections opened within 100 ms of each other): an app that starts 13 requests at once is not storming, one that keeps opening connections is |
+| `reconnect-backoff` | while a host's connections keep failing, the app reconnects after a median wait under 200 ms, or, while every wait is under 1 s, without its waits growing ×1.5 (slower gaps between connections to one host are as likely the app's independent requests as one request's retries). A burst counts as one attempt |
+| `max-open-connections` | more than 16 connections are open at once |
+| `app-exit` | the app exits before the run ends (a crash, or a quit) |
+| `panic` | a `panicked at` line in the app's output |
+| `cpu-spin` | the process stays at 90% CPU or more for 10 s |
+
+What it cannot do, against `nsh-chaos run`, and says so in every report:
+
+- **Connections, not requests.** HTTPS stays encrypted: the proxy sees host, port, timing and bytes. With
+  HTTP/2 one connection carries many requests, so request storms inside a healthy connection are invisible.
+  The only URLs it sees are those the app prints in its WARN/ERROR log lines, listed under `seen`.
+- **Real time.** A 60 s scenario takes 60 s. A seed fixes the fault schedule, not what the app does with it,
+  so a rerun may not fail again, and there is no minimization.
+- **No screen and no user.** No probes (loading, error, blank screen, recovery) and no actions: the app sits
+  where it opens. A signed-out app makes few connections; the app's own data and keychain are used as they
+  are, so sign in once by hand and the runs exercise the signed-in app (against its real backend). Quit the
+  app first: the run warns when another instance is open, since instances share that data.
+- **Only traffic that honors the proxy variables.** Each run samples the process's TCP connections, and lists
+  any that went around the proxy (no faults reached them).
+
+The report goes to `.nsh-chaos/blackbox/`: `report.json`, and per seed a JSON trace (connections, faults,
+log lines, CPU/RSS samples) and a readable `timeline.txt`.
+
 ## Layout
 
 ```
@@ -235,7 +277,7 @@ src/          the library (TypeScript, an nshm: nsh.json "exports")
   network.ts               the simulated network: healthy routes + fault episodes, request log
   run.ts                   drives the app on the manual clock; probes, invariants, minimization
   oracles.ts               request-log oracles
-cli/          the nsh-chaos command (Rust): config, sharding, reports, replay
+cli/          the nsh-chaos command (Rust): config, sharding, reports, replay; blackbox.rs: the black-box mode
 schema/       nsh-chaos.toml and trace JSON Schemas
 examples/     retry-storm (fails), resilient (passes), stale-search (script + invariant)
 tests/        the library's tests: `cd tests && nsh test`

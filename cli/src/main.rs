@@ -4,6 +4,8 @@
 //! `.nsh-chaos/` directory, runs them with `nsh test -j`, collects the result line each scenario prints, and
 //! writes a report: `report.json`, a replay file and a JSONL trace per failing seed, and a JUnit file.
 
+mod blackbox;
+
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -82,6 +84,9 @@ enum Cmd {
         #[arg(long, default_value = "App.tsx")]
         entry: String,
     },
+    /// Run seeded connection-level faults against a built app (`.app`, `.dmg` or executable) with no source:
+    /// real time, a fault-injecting proxy, and oracles on connections, exits, panics and CPU.
+    Blackbox(blackbox::BlackboxArgs),
     /// List the fault presets.
     Presets,
 }
@@ -191,8 +196,13 @@ fn main() -> ExitCode {
         Cmd::Run(args) => run(args),
         Cmd::Replay(args) => replay(args),
         Cmd::Init { dir, entry } => init(&dir, &entry).map(|_| true),
+        Cmd::Blackbox(args) => blackbox::run(args),
         Cmd::Presets => {
             for (name, summary) in PRESETS {
+                println!("{name:<20} {summary}");
+            }
+            println!("\nblack-box presets (nsh-chaos blackbox):");
+            for (name, summary) in blackbox::PRESETS {
                 println!("{name:<20} {summary}");
             }
             Ok(true)
