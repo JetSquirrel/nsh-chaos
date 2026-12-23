@@ -315,7 +315,7 @@ tests/        the library's tests: `cd tests && nsh test`
 docs/         DESIGN.md: architecture, determinism findings, roadmap
 ```
 
-Requires NSH 0.10 (`nsh` on the PATH or `--nsh`).
+Requires NSH 0.11 (`nsh` on the PATH or `--nsh`).
 
 ## License
 
