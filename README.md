@@ -239,6 +239,7 @@ or used where it is already mounted) or any executable.
 ```sh
 nsh-chaos blackbox ~/Downloads/MyApp.dmg -n 5 --duration 60
 nsh-chaos blackbox MyApp.app --preset outage,slow-loris --target '*.example.com'
+nsh-chaos blackbox MyApp.app --loading id:skeleton --error id:failure --ready id:feed   # judge the screen too
 ```
 
 The app starts with `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` pointing at a proxy the command runs, and a seed
@@ -255,6 +256,17 @@ What it judges:
 | `app-exit` | the app exits before the run ends (a crash, or a quit) |
 | `panic` | a `panicked at` line in the app's output |
 | `cpu-spin` | the process stays at 90% CPU or more for 10 s |
+| `blank-screen` | a window shows no text and no labels for more than 5 s (`--max-blank`) |
+| `loading-timeout` | loading shows for more than 15 s without a break (`--max-loading`). Needs `--loading`, or a view that reports it is busy |
+| `recovery` | the app is not back within 10 s of the faults stopping (`--recover-within`): `--ready` shows, or neither `--loading` nor `--error` does. Needs one of the three |
+
+**The screen is read, never touched.** Once a second the last three oracles read the app's windows through the
+macOS Accessibility API, where NSH exposes each `testID`. Allow your terminal in System Settings → Privacy &
+Security → Accessibility, and keep the Mac unlocked and awake: macOS hides windows from the API while it is
+locked. Probes are written as in `nsh-chaos.toml` (`id:`, `label:`, `text:`, or a bare string for any of them).
+Without the source, run once with no probes: `report.json` lists the testIDs seen under `testIds`, and each trace
+says when. An oracle that could not be judged (no permission, no probe, a locked Mac) is listed under `not
+evaluated`, never passed silently. Reports keep states and testIDs, not the texts on screen.
 
 What it cannot do, against `nsh-chaos run`, and says so in every report:
 
@@ -263,8 +275,8 @@ What it cannot do, against `nsh-chaos run`, and says so in every report:
   The only URLs it sees are those the app prints in its WARN/ERROR log lines, listed under `seen`.
 - **Real time.** A 60 s scenario takes 60 s. A seed fixes the fault schedule, not what the app does with it,
   so a rerun may not fail again, and there is no minimization.
-- **No screen and no user.** No probes (loading, error, blank screen, recovery) and no actions: the app sits
-  where it opens. A signed-out app makes few connections; the app's own data and keychain are used as they
+- **No user.** No actions: the app sits where it opens. The screen is read once a second, so a state shorter than
+  that can be missed, and a view in the accessibility tree counts as shown even when something covers it. A signed-out app makes few connections; the app's own data and keychain are used as they
   are, so sign in once by hand and the runs exercise the signed-in app (against its real backend).
 - **Only traffic that honors the proxy variables.** Each run samples the process's TCP connections, and lists
   any that went around the proxy (no faults reached them).
@@ -296,7 +308,7 @@ src/          the library (TypeScript, an nshm: nsh.json "exports")
   network.ts               the simulated network: healthy routes + fault episodes, request log
   run.ts                   drives the app on the manual clock; probes, invariants, minimization
   oracles.ts               request-log oracles
-cli/          the nsh-chaos command (Rust): config, sharding, reports, replay; blackbox.rs: the black-box mode
+cli/          the nsh-chaos command (Rust): config, sharding, reports, replay; blackbox.rs, screen.rs: the black-box mode
 schema/       nsh-chaos.toml and trace JSON Schemas
 examples/     retry-storm (fails), resilient (passes), stale-search (script + invariant)
 tests/        the library's tests: `cd tests && nsh test`

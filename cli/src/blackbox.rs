@@ -4,11 +4,12 @@
 //! draws a fault schedule (resets, refusals, delays, blackholes, stalls, throttling, mid-stream cuts), and the
 //! proxy applies it to the app's connections as they come. HTTPS stays encrypted end to end: the proxy sees a
 //! host, a port, timing and byte counts, never a URL or a status. So the oracles judge connections, not
-//! requests, plus what the process itself shows: an early exit, a panic in its log, a CPU spin.
+//! requests, plus what the process itself shows: an early exit, a panic in its log, a CPU spin. On macOS the
+//! screen is read through the Accessibility API (screen.rs): blank, stuck loading, not back after the faults.
 //!
 //! What this cannot do, against `nsh-chaos run`: time is real (a 60 s scenario takes 60 s, and a seed fixes the
-//! fault schedule, not what the app does with it, so a rerun may not fail again), there is no minimization,
-//! there are no probes of what the screen shows, and no user actions.
+//! fault schedule, not what the app does with it, so a rerun may not fail again), there is no minimization
+//! and there are no user actions.
 
 use clap::Args;
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::screen::{self, Probes, Reading, Screen, ScreenLimits, Selector, check_screen, parse_selector};
 use crate::{Fail, exit_description, secs};
 
 pub const PRESETS: &[(&str, &str)] = &[
@@ -81,6 +83,25 @@ pub struct BlackboxArgs {
     /// Seconds of ≥90% CPU in a row that count as a spin (0 turns the oracle off).
     #[arg(long, default_value_t = 10)]
     cpu_spin: u64,
+    /// What the app shows while it loads: id:<testID>, label:<label>, text:<text>, or any of these (macOS; your
+    /// terminal needs the Accessibility permission, as for the other screen checks).
+    #[arg(long, value_name = "SELECTOR", value_parser = parse_selector)]
+    loading: Option<Selector>,
+    /// What the app shows when something failed.
+    #[arg(long, value_name = "SELECTOR", value_parser = parse_selector)]
+    error: Option<Selector>,
+    /// What the app shows when it works: it is back once this shows.
+    #[arg(long, value_name = "SELECTOR", value_parser = parse_selector)]
+    ready: Option<Selector>,
+    /// Most seconds loading may show without a break (0 turns the oracle off).
+    #[arg(long, default_value_t = 15)]
+    max_loading: u64,
+    /// Most seconds a window may show no text (0 turns the oracle off).
+    #[arg(long, default_value_t = 5)]
+    max_blank: u64,
+    /// Seconds the app has to be back once the faults stop (0 turns the oracle off).
+    #[arg(long, default_value_t = 10)]
+    recover_within: u64,
     /// Also snapshot and restore this file or folder (repeatable). The app's own data under ~/Library and its
     /// preferences are included by default for a `.app`.
     #[arg(long = "state", value_name = "PATH")]
@@ -94,6 +115,12 @@ pub struct BlackboxArgs {
     /// Print the app's log as it runs.
     #[arg(short, long)]
     verbose: bool,
+}
+
+impl BlackboxArgs {
+    fn probes(&self) -> Probes {
+        Probes { loading: self.loading.clone(), error: self.error.clone(), ready: self.ready.clone() }
+    }
 }
 
 // ----- randomness: the same mulberry32 and hash32 as src/rng.ts -----
@@ -767,6 +794,31 @@ fn sample(pid: u32, proxy_port: u16, t0: Instant, watch: Arc<Mutex<Watch>>, done
     })
 }
 
+/// Reads the app's screen once a second. On a thread of its own: an app that hangs answers late or not at all.
+fn watch_screen(pid: u32, probes: Probes, t0: Instant, done: Arc<AtomicBool>) -> thread::JoinHandle<Screen> {
+    thread::spawn(move || {
+        let mut seen = Screen { unavailable: screen::unavailable(), ..Default::default() };
+        while seen.unavailable.is_none() && !done.load(Ordering::Relaxed) {
+            let started = Instant::now();
+            let t = t0.elapsed().as_millis() as u64;
+            let reading = screen::read(pid);
+            if done.load(Ordering::Relaxed) {
+                break; // the app was being stopped meanwhile
+            }
+            match reading {
+                Reading::Nodes(nodes) => seen.record(t, Some(&nodes), &probes),
+                Reading::NoWindow => seen.record(t, None, &probes),
+                Reading::Locked => seen.locked += 1,
+                Reading::Missed => seen.missed += 1,
+            }
+            while started.elapsed() < Duration::from_millis(screen::INTERVAL) && !done.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        seen
+    })
+}
+
 /// Signals the app's whole process group (it was started in one of its own), so helpers it spawned go too.
 fn signal_group(child: &Child, signal: &str) {
     let _ = Command::new("kill").args([signal, "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
@@ -792,6 +844,7 @@ struct Outcome {
     conns: Vec<Conn>,
     peak_open: (i64, u64),
     watch: Watch,
+    screen: Screen,
     /// Set when the app exited on its own before the run ended.
     early_exit: Option<(u64, String)>,
 }
@@ -837,6 +890,7 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
     ];
     let done = Arc::new(AtomicBool::new(false));
     let sampler = sample(child.id(), port, t0, watch.clone(), done.clone());
+    let viewer = watch_screen(child.id(), args.probes(), t0, done.clone());
 
     let deadline = t0 + Duration::from_millis(scenario.duration);
     let mut early_exit = None;
@@ -860,6 +914,7 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
     }
     let interrupted = INTERRUPTED.load(Ordering::Relaxed);
     let _ = sampler.join();
+    let screen = viewer.join().unwrap_or_default();
     // A process outside the group (one that started its own) may still hold the app's output open: stop
     // waiting for its last lines after 2 s.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -878,7 +933,7 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
     if interrupted {
         return Err("interrupted".into());
     }
-    Ok(Outcome { conns, peak_open, watch, early_exit })
+    Ok(Outcome { conns, peak_open, watch, screen, early_exit })
 }
 
 // ----- the app's state: saved before the run, put back before each seed and after the last -----
@@ -1286,6 +1341,21 @@ fn check_process(limits: &Limits, outcome: &Outcome) -> Vec<Value> {
     out
 }
 
+/// When the faults stopped being felt: the end of the last fault window, or later. A connection opened just before the last fault window ends can still be
+/// waiting out its delay, or be throttled until it closes: the app is not late to recover until those are over.
+/// A blackholed or stalled one does not count: noticing it is the app's job.
+fn calm_from(episodes: &[Episode], duration: u64, conns: &[Conn]) -> u64 {
+    let fault_end = episodes.iter().map(|e| e.end).max().unwrap_or(0);
+    conns
+        .iter()
+        .filter_map(|c| match c.fault {
+            Some((_, Fault::Delay(_))) => Some(c.opened.or(c.end).unwrap_or(duration)),
+            Some((_, Fault::Throttle(_))) => Some(c.end.unwrap_or(duration)),
+            _ => None,
+        })
+        .fold(fault_end, u64::max)
+}
+
 fn log_level(line: &str) -> Option<&'static str> {
     let l = line.trim_start();
     // tracing ("ERROR target: …", "2026-…Z ERROR …") and plain "error:" prefixes.
@@ -1348,6 +1418,9 @@ fn timeline(scenario: &Scenario, outcome: &Outcome, violations: &[Value]) -> Vec
     }
     for (t, remote) in outcome.watch.bypass.iter().map(|(r, t)| (t, r)) {
         lines.push((*t, format!("⚠ direct connection to {remote}, around the proxy"), None));
+    }
+    for (t, state) in outcome.screen.changes() {
+        lines.push((t, format!("◆ screen: {state}"), None));
     }
     for v in violations {
         lines.push((v["t"].as_u64().unwrap_or(0), format!("✗ {}: {}", v["oracle"].as_str().unwrap_or(""), v["message"].as_str().unwrap_or("")), None));
@@ -1478,6 +1551,13 @@ fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&
     let mut seen_hosts: BTreeMap<String, usize> = BTreeMap::new();
     let mut bypass_all: BTreeSet<String> = BTreeSet::new();
     let mut urls_in_log: BTreeMap<String, usize> = BTreeMap::new();
+    let probes = args.probes();
+    let screen_limits = ScreenLimits { max_loading: args.max_loading * 1000, max_blank: args.max_blank * 1000, recover_within: args.recover_within * 1000 };
+    // Per oracle and reason, the seeds it could not judge.
+    let mut skipped_all: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
+    let mut test_ids: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut readings, mut missed, mut locked) = (0, 0, 0);
+    let mut shown = [false; 3];
     for seed in first..first + count {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err("interrupted".into());
@@ -1494,6 +1574,21 @@ fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&
         let outcome = run_scenario(args, target, &scenario, seed32)?;
         let mut violations = check_conns(limits, &outcome.conns, outcome.peak_open);
         violations.extend(check_process(limits, &outcome));
+        let calm = calm_from(&scenario.episodes, scenario.duration, &outcome.conns);
+        let verdict = check_screen(&screen_limits, &probes, &outcome.screen, calm);
+        violations.extend(verdict.violations);
+        for (oracle, why) in &verdict.skipped {
+            *skipped_all.entry((oracle, why.clone())).or_default() += 1;
+        }
+        for id in outcome.screen.ids.keys() {
+            *test_ids.entry(id.clone()).or_default() += 1;
+        }
+        readings += outcome.screen.shots.len();
+        missed += outcome.screen.missed;
+        locked += outcome.screen.locked;
+        for s in &outcome.screen.shots {
+            shown = [shown[0] || s.loading, shown[1] || s.error, shown[2] || s.ready];
+        }
         violations.sort_by_key(|v| v["t"].as_u64().unwrap_or(0));
         let passed = violations.is_empty();
         print!("{}", if passed { "." } else { "F" });
@@ -1529,6 +1624,9 @@ fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&
             "peakCpu": outcome.watch.samples.iter().map(|s| s.1).fold(0.0, f64::max),
             "peakRssMb": outcome.watch.samples.iter().map(|s| s.2).max().unwrap_or(0) / 1024,
             "bypassed": outcome.watch.bypass.len(),
+            "maxLoadingMs": verdict.max_loading,
+            "maxBlankMs": verdict.max_blank,
+            "recoveryMs": verdict.recovery,
         });
         let lines = timeline(&scenario, &outcome, &violations);
         let trace = json!({
@@ -1539,7 +1637,15 @@ fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&
             "passed": passed,
             "scenario": { "seed": seed, "duration": scenario.duration, "presets": scenario.presets, "episodes": scenario.episodes.iter().map(Episode::json).collect::<Vec<_>>() },
             "violations": violations,
+            "skipped": verdict.skipped,
             "metrics": metrics,
+            "screen": {
+                "changes": outcome.screen.changes().iter().map(|(t, s)| json!({ "t": t, "state": s })).collect::<Vec<_>>(),
+                "readings": outcome.screen.shots.len(),
+                "missed": outcome.screen.missed,
+                "locked": outcome.screen.locked,
+                "testIds": outcome.screen.ids.iter().map(|(id, (a, b))| (id.clone(), json!([a, b]))).collect::<serde_json::Map<_, _>>(),
+            },
             "connections": outcome.conns.iter().map(Conn::json).collect::<Vec<_>>(),
             "log": outcome.watch.log.iter().map(|(t, s, l)| json!({ "t": t, "stream": s, "line": l })).collect::<Vec<_>>(),
             "samples": outcome.watch.samples.iter().map(|(t, c, r)| json!({ "t": t, "cpu": c, "rssKb": r })).collect::<Vec<_>>(),
@@ -1594,7 +1700,22 @@ fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&
         let presets: Vec<&str> = r["scenario"]["presets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         println!("    presets: {}", presets.join(", "));
         println!("    timeline: {}", out.join("failures").join(format!("seed-{seed}.timeline.txt")).display());
-        println!("    rerun: nsh-chaos blackbox {} --seed {seed} -n 1  (real time: the same faults, not always the same failure)", args.app.display());
+        // What the seed draws depends on these too.
+        let mut same = format!("--duration {} --recovery {}", args.duration, args.recovery);
+        if let Some(list) = &args.preset {
+            same.push_str(&format!(" --preset {}", list.join(",")));
+        }
+        if let Some(list) = &args.target {
+            same.push_str(&format!(" --target '{}'", list.join(",")));
+        }
+        println!("    rerun: nsh-chaos blackbox {} --seed {seed} -n 1 {same}  (add your other options; real time: the same faults, not always the same failure)", args.app.display());
+    }
+
+    if !skipped_all.is_empty() {
+        println!("\n  not evaluated");
+        for ((oracle, why), n) in &skipped_all {
+            println!("  {oracle:<22} {n:>3} seeds   {why}");
+        }
     }
 
     // What the run could see, so a pass is not read as more than it is.
@@ -1624,6 +1745,17 @@ fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&
             println!("      {n:>5}  {u}");
         }
     }
+    if locked > 0 {
+        println!("    warning: the Mac was locked for {locked} readings of the screen, which showed nothing");
+    }
+    if readings + missed > 0 {
+        println!("    the screen, {readings} times ({missed} readings unanswered); {} testIDs (report.json)", test_ids.len());
+        for (name, probe, was) in [("--loading", &probes.loading, shown[0]), ("--error", &probes.error, shown[1]), ("--ready", &probes.ready, shown[2])] {
+            if readings > 0 && probe.is_some() && !was {
+                println!("    note: {name} never showed; if you expected it to, check the selector");
+            }
+        }
+    }
     let report = json!({
         "mode": "blackbox",
         "app": target.label,
@@ -1635,7 +1767,8 @@ fn run_seeds(args: &BlackboxArgs, target: &Target, limits: &Limits, presets: &[&
         "hosts": seen_hosts,
         "bypassed": bypass_all,
         "logUrls": urls_in_log,
-        "results": results.iter().map(|r| json!({ "seed": r["seed"], "passed": r["passed"], "presets": r["scenario"]["presets"], "violations": r["violations"], "metrics": r["metrics"] })).collect::<Vec<_>>(),
+        "testIds": test_ids,
+        "results": results.iter().map(|r| json!({ "seed": r["seed"], "passed": r["passed"], "presets": r["scenario"]["presets"], "violations": r["violations"], "skipped": r["skipped"], "metrics": r["metrics"] })).collect::<Vec<_>>(),
     });
     fs::write(out.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|e| e.to_string())?;
     println!("\n  report: {}", out.join("report.json").display());
@@ -1683,6 +1816,17 @@ mod tests {
         for ep in &a.episodes {
             assert!(ep.end <= 45_000, "faults end before the recovery: {ep:?}");
         }
+    }
+
+    #[test]
+    fn recovery_is_timed_from_when_the_faults_stop_being_felt() {
+        let ep = |end| Episode { id: 0, preset: "outage", start: 0, end, p: 1.0, fault: FaultSpec::Reset };
+        let with = |fault, opened, end| Conn { fault: Some((0, fault)), opened, end, ..conn(0, 16_000, 0, false) };
+        let calm = |conns: &[Conn]| calm_from(&[ep(5_000), ep(17_000)], 40_000, conns);
+        assert_eq!(calm(&[]), 17_000);
+        assert_eq!(calm(&[with(Fault::Delay(9_000), Some(25_000), Some(39_000))]), 25_000);
+        assert_eq!(calm(&[with(Fault::Throttle(2_048), Some(16_100), None)]), 40_000);
+        assert_eq!(calm(&[with(Fault::Blackhole, None, Some(31_000))]), 17_000);
     }
 
     #[test]

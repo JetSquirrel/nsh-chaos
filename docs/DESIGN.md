@@ -136,7 +136,7 @@ app's proxy settings, not NSH's test host.
 |---|---|---|
 | time | virtual, about 150× real time per core | real, one seed after another |
 | unit of a fault | a request | a connection |
-| the screen and the user | probes, actions | none |
+| the screen and the user | probes each tick, actions | probes once a second (macOS), no actions |
 | a failing seed | re-run, minimized, replayed | the same fault schedule can be run again; the failure may not come back |
 
 Choices, and why:
@@ -154,6 +154,16 @@ Choices, and why:
   then imported, because `defaults import` merges keys.
 - **One instance only.** A second launch may hand off to the running app, and both would share the data being put
   back, so an open app stops the run.
+- **The screen is read, not driven** (`cli/src/screen.rs`). NSH exposes `testID` as `AXIdentifier` (checked on a
+  shipped NSH app), so probes need no source. Pressing things is left out: the app is real, and so are its account
+  and servers. A stretch of loading or blank is timed from its first reading to its last, and a gap of over 5 s
+  between readings ends it, so a reported time is never longer than what was seen. An app back between two
+  readings gets the benefit of the doubt.
+- **Recovery is timed from when the faults stop being felt.** A connection delayed or throttled just before the
+  last window closes outlives it, so the clock starts when those are over. A blackholed or stalled one does not
+  move it: noticing that is the app's job.
+- **A locked Mac is not a blank app.** While the Mac is locked, macOS returns the app itself in place of its
+  windows. Those readings are counted apart, and the screen oracles report `not evaluated`.
 - **A process group per seed.** Helpers the app spawned are stopped with it; one left behind kept the app's output
   open and hung the run.
 
@@ -183,9 +193,8 @@ reproducibility re-run plus minimization take 10–40 extra runs (`shrink.maxRun
   fine-grained shrinking (ddmin + duration binary search + fault-window narrowing + step shifting),
   coverage-guided scenario mutation (`--guided`, `runGuided`), and SARIF 2.1.0 output (`--sarif`).
 - **Done since 0.2**: `nsh-chaos blackbox`, connection faults against a built app, with its state saved and put
-  back around every seed; a seed with no result fails the run (`no-result`).
+  back around every seed and its screen judged through the macOS Accessibility API; a seed with no result fails the
+  run (`no-result`).
 - **Next**:
-  - screen checks for black-box runs through the macOS Accessibility API, if NSH exposes `testID`s there (not yet
-    verified)
   - an `untrusted-module` preset for TSX modules loaded at run time (`.nshpkg`), under host resource quotas
   - the upstream `nsh/test` additions above
