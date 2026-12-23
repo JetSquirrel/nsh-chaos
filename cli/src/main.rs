@@ -5,6 +5,7 @@
 //! writes a report: `report.json`, a replay file and a JSONL trace per failing seed, and a JUnit file.
 
 mod blackbox;
+mod screen;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value, json};
