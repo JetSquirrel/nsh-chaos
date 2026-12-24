@@ -506,8 +506,18 @@ fn handle(proxy: Arc<Proxy>, mut client: TcpStream, id: u64) {
             None => (rest, "/"),
         };
         let (h, p) = split_host_port(authority, 80);
-        let mut head2 = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
-        head2.extend_from_slice(text.split_once("\r\n").map(|(_, r)| r).unwrap_or("\r\n").as_bytes());
+        // One request per connection: a client that kept this one alive could send its next request, for
+        // another host, down a relay that only leads to this one.
+        let mut head2 = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n").into_bytes();
+        for line in text.split("\r\n").skip(1).filter(|l| !l.is_empty()) {
+            let name = line.split(':').next().unwrap_or("").trim();
+            if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("proxy-connection") {
+                continue;
+            }
+            head2.extend_from_slice(line.as_bytes());
+            head2.extend_from_slice(b"\r\n");
+        }
+        head2.extend_from_slice(b"\r\n");
         (h, p, Some(target.clone()), head2)
     };
     let t = proxy.now();
@@ -929,7 +939,8 @@ fn run_scenario(args: &BlackboxArgs, target: &Target, scenario: &Scenario, seed3
     let mut conns = proxy.conns.lock().unwrap().clone();
     conns.sort_by_key(|c| (c.t, c.id));
     let peak_open = *proxy.peak_open.lock().unwrap();
-    let watch = Arc::try_unwrap(watch).map(|m| m.into_inner().unwrap()).unwrap_or_default();
+    // Taken, not unwrapped: a reader still waiting on a helper's open pipe holds a reference.
+    let watch = std::mem::take(&mut *watch.lock().unwrap());
     if interrupted {
         return Err("interrupted".into());
     }
@@ -1509,6 +1520,17 @@ pub fn run(args: BlackboxArgs) -> Result<bool, Fail> {
     let snapshot = if kinds.is_empty() { None } else { Some(Snapshot::take(&snap_dir, &kinds)?) };
     let result = run_seeds(&args, &target, &limits, &presets, snapshot.as_ref());
     if let Some(snap) = snapshot {
+        // The app was opened meanwhile: putting its data back would pull it from under that instance.
+        let pids = running_instances(&target);
+        if !pids.is_empty() {
+            let why = result.err().unwrap_or_else(|| "the app is running".into());
+            return Err(format!(
+                "{why}\n  the app's state was not put back while it runs (pid {}). What was saved before the run is in {}.\n  quit the app, then: nsh-chaos blackbox {} --restore-state",
+                pids.join(", "),
+                snap.dir.display(),
+                args.app.display()
+            ));
+        }
         if let Err(e) = snap.restore() {
             return Err(format!(
                 "could not put the app's state back: {e}\n  what was saved before the run is in {}: nsh-chaos blackbox {} --restore-state",
@@ -1801,7 +1823,8 @@ mod tests {
         // mulberry32(1) and hash32("a") as src/rng.ts computes them.
         let mut r = Rng::new(1);
         assert!((r.next() - 0.6270739405881613).abs() < 1e-12);
-        assert_eq!(hash32(&["a"]), hash32(&["a"]));
+        assert_eq!(hash32(&["a"]), 483_993_982);
+        assert_eq!(hash32(&["7", "conn", "3"]), 2_474_059_077);
         assert_ne!(hash32(&["ab", "c"]), hash32(&["a", "bc"]));
     }
 

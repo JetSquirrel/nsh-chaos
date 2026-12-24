@@ -77,6 +77,7 @@ const ORACLE_KEYS = [
   "maxEndpointRate", "maxTotalRate", "backoff", "maxInflight", "maxLoading", "maxBlank", "recoverWithin",
   "appErrors", "unhandledRejections", "maxCommitRate", "maxLayoutRate", "dependencyIsolation", "maxWsConnectRate", "wsBackoff",
 ];
+const BACKOFF_KEYS = ["minStreak", "minGap", "growth", "cap"];
 const FAULT_KINDS = ["status", "error", "latency", "hang", "offline", "corrupt", "stream", "module", "storage", "ws"];
 const STORAGE_MODES = ["corrupt-json", "empty", "truncate", "wrong-type", "null-fields"];
 const WS_ACTIONS = ["drop", "reject", "delay", "drop-frame", "reorder", "corrupt", "blackhole"];
@@ -117,6 +118,11 @@ export function resolveConfig(config: ChaosConfig): ResolvedConfig {
   checkKeys(config, CONFIG_KEYS, "the configuration");
   const o = config.oracles ?? {};
   checkKeys(o, ORACLE_KEYS, "oracles");
+  checkKeys(config.probes ?? {}, ["loading", "error", "ready"], "probes");
+  if (o.backoff) checkKeys(o.backoff, BACKOFF_KEYS, "oracles.backoff");
+  if (o.wsBackoff) checkKeys(o.wsBackoff, BACKOFF_KEYS, "oracles.wsBackoff");
+  if (config.shrink && typeof config.shrink === "object") checkKeys(config.shrink, ["maxRuns"], "shrink");
+  (config.faults ?? []).forEach((f, i) => checkKeys(f, ["start", "end", "match", "p", "fault"], `faults[${i}]`));
 
   const duration = ms(config.duration ?? 60_000, "duration");
   const tick = ms(config.tick ?? 50, "tick");

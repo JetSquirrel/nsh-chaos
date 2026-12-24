@@ -227,7 +227,9 @@ Not controlled, and reported rather than hidden:
   request made in the last frame of a tick is sometimes recorded in the next tick. The app's behavior is the
   same on every run (measured: identical request sequences, faults, latencies and screens over 3 tick sizes ×
   3 seeds × 5 runs), so the reproducibility check compares behavior, and every oracle allows one tick of
-  slack. See [docs/DESIGN.md](docs/DESIGN.md) for the details and the small NSH change that would remove it.
+  slack. The exception is a request storm: a request recorded one tick later can fall on the other side of a
+  fault window and meet a different fault (seen on `examples/retry-storm`, seed 3: 927 or 930 requests from
+  run to run), and the report then says `NOT reproducible`. See [docs/DESIGN.md](docs/DESIGN.md) for the details and the small NSH change that would remove it.
 - **Simulation is not production.** Headless NSH runs the real engine, layout and JS, but not a device's
   network stack, renderer or memory pressure. `blank-screen` sees text, not pixels.
 
@@ -308,9 +310,12 @@ src/          the library (TypeScript, an nshm: nsh.json "exports")
   network.ts               the simulated network: healthy routes + fault episodes, request log
   run.ts                   drives the app on the manual clock; probes, invariants, minimization
   oracles.ts               request-log oracles
+  ws.ts ws-client.ts       WebSocket chaos: the hub and its oracles, and the app-side client ("nsh-chaos/ws")
+  telemetry.ts             telemetry oracles (OTLP/JSON and generic beacons)
+  coverage.ts              behavioral coverage and scenario mutation (--guided)
 cli/          the nsh-chaos command (Rust): config, sharding, reports, replay; blackbox.rs, screen.rs: the black-box mode
 schema/       nsh-chaos.toml and trace JSON Schemas
-examples/     retry-storm (fails), resilient (passes), stale-search (script + invariant)
+examples/     retry-storm (fails), resilient (passes), stale-search (script + invariant), partial-degrade (optional targets, extra presets)
 tests/        the library's tests: `cd tests && nsh test`
 docs/         DESIGN.md: architecture, determinism findings, roadmap
 ```
