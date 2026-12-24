@@ -438,6 +438,9 @@ export async function runScenario(cfg: ResolvedConfig, scenario: Scenario): Prom
     clockOffset: 0,
     advanceClock: (ms) => {
       net.now += ms;
+      // Nobody saw the screen while the device slept: a stretch of loading or blank does not count that time.
+      if (loadingSince !== null) loadingSince += ms;
+      if (blankSince !== null) blankSince += ms;
     },
   };
   const pendingTimers: { at: number; fire: () => void }[] = [];

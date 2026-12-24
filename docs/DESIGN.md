@@ -11,7 +11,7 @@ approach to NSH apps.
 
 The seam is NSH's own headless test host, `nsh/test`, which already gives the test control of what DST needs:
 
-| DST needs | NSH 0.9 provides |
+| DST needs | NSH provides |
 |---|---|
 | virtual time | `open(entry, { clock })`: a manual clock; `clock.runFor(ms)` moves it a display frame at a time, running timers, frames and animations in order |
 | simulated I/O | `open(entry, { network })`: a route function answers every request (status, body, delay, error, a body that never ends) |
@@ -57,7 +57,7 @@ proposal planned to prototype already exists. nsh-chaos is a library on top of t
 | `render-storm` / `layout-thrash` | deterministic `app.workCounts()` deltas per tick, peak over a sliding 1 s window; layouts leave out step ticks and the window's heaviest tick, so a screen mounting once does not count | headless only (skipped cleanly on real `--target` hosts) |
 | `dependency-isolation` | checks `probes.error` while only `optionalTargets` episodes are active and no core request failed | requires `optionalTargets` and `probes.error` |
 
-## Determinism findings (measured on NSH 0.9.0)
+## Determinism findings (1–4 measured on NSH 0.9.0, 5 on 0.11.0)
 
 1. **The app's behavior is deterministic** given the scenario: across 3 tick sizes (50, 47 and 16 ms) × 3 seeds
    × 5 runs, the request sequence (endpoints, faults, outcomes, latencies), request count and screen states
@@ -74,6 +74,11 @@ proposal planned to prototype already exists. nsh-chaos is a library on top of t
    shift of one request in about 1 of 7 batches of 6 runs).
 4. **`Math.random()` in the app is not seeded** (two runs of the same app printed different values), so an app
    that jitters its backoff with it behaves differently on each run. The reproducibility check reports that.
+5. **Under a request storm, finding 2 can change behavior, not only timestamps.** Whether a request meets a
+   fault depends on the tick it is recorded in (`t` against the episode's `[start, end)`), so a request recorded
+   one tick late at a window's edge meets a different fault. `examples/retry-storm` seed 3 (no `Math.random` in
+   the app) made 927 or 930 requests over 6 runs, with two signatures; the other 7 seeds were identical every
+   time. Such a seed is reported `NOT reproducible`. `StubRequest.time` below would remove this too.
 
 ### What would make NSH a complete DST host
 
@@ -192,7 +197,8 @@ reproducibility re-run plus minimization take 10–40 extra runs (`shrink.maxRun
   dependency-isolation oracle, Resiliency Score reporting, `replay --target <platform> --screenshot`,
   fine-grained shrinking (ddmin + duration binary search + fault-window narrowing + step shifting),
   coverage-guided scenario mutation (`--guided`, `runGuided`), and SARIF 2.1.0 output (`--sarif`).
-- **Done since 0.2**: `nsh-chaos blackbox`, connection faults against a built app, with its state saved and put
+- **Done since 0.2**: NSH 0.11 required; WebSocket chaos (`nsh-chaos/ws`), telemetry oracles, `storage-corrupt`;
+  `nsh-chaos blackbox`, connection faults against a built app, with its state saved and put
   back around every seed and its screen judged through the macOS Accessibility API; a seed with no result fails the
   run (`no-result`).
 - **Next**:

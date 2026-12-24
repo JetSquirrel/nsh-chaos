@@ -966,6 +966,8 @@ fn summarize(loaded: &Loaded, results: &[Value], out: &Path, wall: f64) -> Resul
             "version": 1,
             "app": loaded.app_dir.display().to_string(),
             "config": loaded.config_path.display().to_string(),
+            // As the run had them (--preset included): some defaults depend on the presets.
+            "presets": loaded.config.get("presets"),
             "seed": seed,
             "violations": r["violations"],
             "scenario": r["scenario"],
@@ -993,7 +995,7 @@ fn summarize(loaded: &Loaded, results: &[Value], out: &Path, wall: f64) -> Resul
                 println!("    minimized ({} runs{dur_info}): {}", m["runs"], minimized_summary(m));
             }
             if r["reproducible"] == Value::Bool(false) {
-                println!("    NOT reproducible: a second run made other requests or broke other oracles (Math.random, crypto or real time in the app)");
+                println!("    NOT reproducible: a second run made other requests or broke other oracles (Math.random, crypto or real time in the app; or, under a request storm, a request recorded one tick later that fell on the other side of a fault window)");
             }
             println!("    replay: nsh-chaos replay {}", file.display());
         }
@@ -1282,6 +1284,9 @@ fn replay(args: ReplayArgs) -> Result<bool, Fail> {
     let config = resolve_replay_config(&args.config, &failure);
     let common = Common { dir: PathBuf::from(app), config, nsh: args.nsh.clone(), keep: args.keep, verbose: args.verbose };
     let mut loaded = load(&common)?;
+    if failure["presets"].is_array() {
+        loaded.config.insert("presets".into(), failure["presets"].clone());
+    }
     loaded.config.insert("traceAll".into(), Value::Bool(true));
     loaded.config.insert("checkReproducible".into(), Value::Bool(false));
     if let Some(shot) = &args.screenshot {
